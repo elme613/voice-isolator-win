@@ -1,0 +1,23 @@
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*.log
+
+# Downloaded / converted ONNX models (>100MB each; regenerate with unroll_scan.py)
+model/
+trt_cache/
+
+# Local test audio & outputs
+*.wav
+*.mp3
+*.flac
+
+# Rust build artifacts
+native/target/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
