@@ -15,6 +15,7 @@ trt_cache/
 
 # Rust build artifacts
 native/target/
+dist/
 
 # OS / Editor
 .DS_Store

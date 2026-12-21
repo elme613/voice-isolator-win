@@ -10,6 +10,7 @@ use std::sync::Mutex;
 pub const SR: usize = 48_000;
 pub const N_FFT: usize = 2_048;
 pub const HOP: usize = 480;
+#[allow(dead_code)]
 pub const HALF: usize = N_FFT / 2;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -159,13 +160,20 @@ pub struct DryFallbackBridge {
 
 impl DryFallbackBridge {
     pub fn new(block_samples: usize, delay_samples: usize, fade_samples: usize) -> Self {
-        let ring_len = delay_samples + block_samples * 16;
+        // Reserve room for up to 3 blocks + STFT lookahead so runtime latency switching needs no realloc.
+        let max_delay = delay_samples.max(N_FFT + HOP * 4 + block_samples * 3);
+        let ring_len = max_delay + block_samples * 16;
         let fade_samples = fade_samples.max(1);
+        let resume_thresh = if delay_samples < N_FFT + HOP * 2 + block_samples * 2 {
+            (block_samples / 2).max(HOP)
+        } else {
+            block_samples
+        };
         Self {
             block_samples,
             ring_len,
             fade_samples,
-            resume_thresh: block_samples,
+            resume_thresh,
             dry_ring: vec![0.0; ring_len],
             write_pos: 0,
             in_acc: vec![0.0; block_samples],
@@ -191,6 +199,25 @@ impl DryFallbackBridge {
                 dropped_input_blocks: 0,
             }),
         }
+    }
+
+    /// Dynamically switch target delay (e.g., Normal ×3 / Low-latency ×2 / Ultra-low ×1)
+    /// without reallocating buffers or reloading the ONNX model.
+    pub fn set_delay_samples(&mut self, new_delay_samples: usize, buffer_blocks: usize) {
+        let max_allowed = self.ring_len.saturating_sub(self.block_samples * 4);
+        let target = new_delay_samples.min(max_allowed);
+        self.resume_thresh = if buffer_blocks <= 1 {
+            (self.block_samples / 2).max(HOP)
+        } else {
+            self.block_samples
+        };
+        let mut st = self.shared.lock().unwrap();
+        st.read_pos = self.write_pos - target as i64;
+        st.wet_valid.fill(false);
+        st.in_fallback = true;
+        st.prebuffering = true;
+        st.dropped_late_samples = 0;
+        st.dropped_input_blocks = 0;
     }
 
     /// Process one mono input chunk and write time-aligned output into `out`.

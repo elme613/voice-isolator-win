@@ -1,6 +1,9 @@
 //! Native Windows voice isolator using Rust + ONNX Runtime (CUDA Graph + high-priority stream)
-//! + WASAPI (Pro Audio MMCSS) + timestamped 30ms dry fallback + Win32 tray UI.
+//! + WASAPI (Pro Audio MMCSS) + timestamped 30ms dry fallback + egui control panel + tray UI.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app_ui;
 mod audio_wasapi;
 mod config;
 mod cuda_stream;
@@ -10,8 +13,10 @@ mod stft;
 mod tray_ui;
 
 use anyhow::Result;
-use audio_wasapi::{list_devices, WasapiDuplexStream};
-use config::AppConfig;
+use app_ui::VoiceIsolatorApp;
+use audio_wasapi::{list_devices, MonitorSink, MonitorStream, WasapiDuplexStream};
+use config::{AppConfig, AudioParams};
+use eframe::egui;
 use fallback_bridge::{DryFallbackBridge, HOP, N_FFT, SR};
 use ort_engine::StreamingIsolatorEngine;
 use std::path::PathBuf;
@@ -19,11 +24,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tray_ui::{run_tray_loop, TrayShared, TrayStatusKind, UiStatus};
+use tray_ui::{run_tray_loop, LatencyPoint, TrayShared, TrayStatusKind, UiStatus, MAX_LATENCY_HISTORY};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--list-devices") {
+        attach_parent_console_if_needed();
         println!("=== WASAPI Capture Devices ===");
         for (i, d) in list_devices(true)?.iter().enumerate() {
             println!("  [{i}] {}", d.name);
@@ -37,6 +43,24 @@ fn main() -> Result<()> {
 
     let dry_only = args.iter().any(|a| a == "--dry-only");
     let cli_mode = args.iter().any(|a| a == "--cli");
+    let start_minimized = args.iter().any(|a| a == "--minimized");
+    if cli_mode {
+        attach_parent_console_if_needed();
+    }
+
+    // Single-instance guard (prevents double-opening mic / RTX 3090 VRAM contention)
+    let _instance_guard = match acquire_single_instance_mutex() {
+        Some(g) => g,
+        None => {
+            if cli_mode {
+                eprintln!("[app] Voice Isolator is already running.");
+            } else {
+                focus_existing_window();
+            }
+            return Ok(());
+        }
+    };
+
     let mut cfg = AppConfig::load();
 
     // Optional CLI overrides
@@ -61,7 +85,11 @@ fn main() -> Result<()> {
     }
 
     let block_samples = cfg.block_frames * HOP;
-    let delay_samples = N_FFT + HOP * cfg.lookahead_frames + block_samples * 3;
+    let buf_blocks = cfg.buffer_blocks.clamp(1, 3);
+    let delay_samples = N_FFT + HOP * cfg.lookahead_frames + block_samples * buf_blocks;
+    let budget_ms = cfg.block_frames as f64 * 10.0;
+    let params = Arc::new(AudioParams::from_config(&cfg));
+    let monitor_sink = Arc::new(MonitorSink::new());
     let bridge = Arc::new(Mutex::new(DryFallbackBridge::new(
         block_samples,
         delay_samples,
@@ -72,48 +100,115 @@ fn main() -> Result<()> {
     }
 
     let stop = Arc::new(AtomicBool::new(false));
-    let stream = WasapiDuplexStream::start(
+    let show_window_req = Arc::new(AtomicBool::new(false));
+    let exit_req = Arc::new(AtomicBool::new(false));
+
+    let initial_stream = match WasapiDuplexStream::start(
         Arc::clone(&bridge),
+        Arc::clone(&params),
+        Arc::clone(&monitor_sink),
         cfg.input_device_name.clone(),
         cfg.output_device_name.clone(),
-    )?;
+    ) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("[app] Initial audio stream error: {e:#}");
+            None
+        }
+    };
+
+    let initial_monitor = if cfg.monitor_enabled {
+        MonitorStream::start(
+            Arc::clone(&monitor_sink),
+            Arc::clone(&params),
+            cfg.monitor_device_name.clone(),
+        )
+        .ok()
+    } else {
+        None
+    };
+
+    let mut init_status = UiStatus {
+        budget_ms,
+        ..UiStatus::default()
+    };
+    if dry_only {
+        init_status.kind = TrayStatusKind::Bypass;
+        init_status.summary = "バイパス (dry-only)".to_string();
+        init_status.tooltip = "Voice Isolator: Bypass (dry-only)".to_string();
+    } else if initial_stream.is_none() {
+        init_status.kind = TrayStatusKind::Error;
+        init_status.summary = "オーディオデバイスエラー".to_string();
+        init_status.last_error = Some("オーディオデバイスを開けませんでした。設定を確認してください。".to_string());
+    }
 
     let shared = Arc::new(Mutex::new(TrayShared {
         cfg: cfg.clone(),
+        params: Arc::clone(&params),
         bridge: Arc::clone(&bridge),
-        stream: Some(stream),
+        monitor_sink: Arc::clone(&monitor_sink),
+        stream: initial_stream,
+        monitor_stream: initial_monitor,
         stop: Arc::clone(&stop),
-        status: UiStatus::default(),
+        show_window_req,
+        exit_req,
+        egui_ctx: None,
+        status: init_status,
     }));
 
+    // Spawn model loader + GPU worker in background so the GUI opens instantaneously!
     let mut worker_handle = None;
     if !dry_only {
-        let model_path = resolve_model_path(&cfg.model_path);
-        let dll_dirs = find_runtime_dll_dirs();
-        println!("[app] Model: {}", model_path.display());
-
-        let mut engine = StreamingIsolatorEngine::new(
-            &model_path,
-            &dll_dirs,
-            cfg.block_frames,
-            cfg.lookahead_frames,
-            cfg.high_priority_cuda_stream,
-        )?;
-
         let br_w = Arc::clone(&bridge);
         let sh_w = Arc::clone(&shared);
         let stop_w = Arc::clone(&stop);
-        let budget_ms = cfg.block_frames as f64 * 10.0;
+        let cfg_w = cfg.clone();
+
         worker_handle = Some(
             thread::Builder::new()
                 .name("gpu-worker".to_string())
                 .spawn(move || {
+                    let model_path = resolve_model_path(&cfg_w.model_path);
+                    let dll_dirs = find_runtime_dll_dirs();
+                    println!("[app] Model: {}", model_path.display());
+
+                    let mut engine = match StreamingIsolatorEngine::new(
+                        &model_path,
+                        &dll_dirs,
+                        cfg_w.block_frames,
+                        cfg_w.lookahead_frames,
+                        cfg_w.high_priority_cuda_stream,
+                    ) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            eprintln!("[app] Failed to load ONNX engine: {e:#}");
+                            let mut st = sh_w.lock().unwrap();
+                            st.status.kind = TrayStatusKind::Error;
+                            st.status.summary = "モデル読込エラー".to_string();
+                            st.status.tooltip = "Voice Isolator: Model load error".to_string();
+                            st.status.last_error = Some(format!("モデル読込失敗: {e:#}"));
+                            return;
+                        }
+                    };
+
+                    {
+                        let mut st = sh_w.lock().unwrap();
+                        st.status.kind = if st.cfg.enabled {
+                            TrayStatusKind::Wet
+                        } else {
+                            TrayStatusKind::Bypass
+                        };
+                        st.status.summary = "準備完了".to_string();
+                        st.status.tooltip = "Voice Isolator: Ready".to_string();
+                    }
+
                     let mut stream_offset = 0i64;
                     let mut expected_in_pos: Option<i64> = None;
                     let mut t1 = Vec::<f64>::new();
                     let mut t2 = Vec::<f64>::new();
+                    let mut last_ui_update = Instant::now();
                     let mut last_print = Instant::now();
-                    let mut last_err = false;
+                    let mut last_err: bool;
 
                     while !stop_w.load(Ordering::Relaxed) {
                         let block = match br_w.lock().ok().and_then(|b| b.pop_input_block()) {
@@ -143,17 +238,32 @@ fn main() -> Result<()> {
                                     } else {
                                         t1.push(dt_ms);
                                     }
+                                    if let Ok(mut st) = sh_w.lock() {
+                                        let hist = &mut st.status.latency_history;
+                                        if hist.len() >= MAX_LATENCY_HISTORY {
+                                            hist.pop_front();
+                                        }
+                                        hist.push_back(LatencyPoint {
+                                            ms: dt_ms as f32,
+                                            is_two_lane: is_two,
+                                        });
+                                    }
                                 }
                             }
                             Err(e) => {
                                 last_err = true;
-                                eprintln!("[worker] inference error (staying on dry fallback): {e:#}");
+                                eprintln!(
+                                    "[worker] inference error (staying on dry fallback): {e:#}"
+                                );
+                                if let Ok(mut st) = sh_w.lock() {
+                                    st.status.last_error = Some(format!("推論エラー: {e:#}"));
+                                }
                                 thread::sleep(Duration::from_millis(20));
                             }
                         }
 
-                        if last_print.elapsed() >= Duration::from_secs(2) {
-                            last_print = Instant::now();
+                        if last_ui_update.elapsed() >= Duration::from_millis(500) {
+                            last_ui_update = Instant::now();
                             let stats = br_w.lock().unwrap().take_stats();
                             let in_db = 20.0 * stats.in_peak.max(1e-6).log10();
                             let out_db = 20.0 * stats.out_peak.max(1e-6).log10();
@@ -162,36 +272,54 @@ fn main() -> Result<()> {
                             } else {
                                 0.0
                             };
-                            let m1 = avg_str(&t1);
-                            let m2 = avg_str(&t2);
-                            t1.clear();
-                            t2.clear();
-                            let summary = format!(
-                                "1L {m1} | 2L {m2} | ahead {:.0}ms | fb {fb_pct:.1}%",
-                                stats.ahead_samples as f64 / SR as f64 * 1000.0
-                            );
-                            let mut st = sh_w.lock().unwrap();
-                            let kind = if !st.cfg.enabled {
-                                TrayStatusKind::Bypass
-                            } else if last_err {
-                                TrayStatusKind::Error
-                            } else if fb_pct >= 5.0 || stats.in_fallback {
-                                TrayStatusKind::Fallback
-                            } else {
-                                TrayStatusKind::Wet
-                            };
-                            st.status = UiStatus {
-                                kind,
-                                summary: summary.clone(),
-                                tooltip: format!("Voice Isolator: {summary}"),
-                            };
-                            println!(
-                                "[status] in={in_db:5.1}dB out={out_db:5.1}dB | 1L={m1} 2L={m2} (budget={budget_ms:.0}ms) | mix={:.2} ahead={:.0}ms | fb={fb_pct:.1}% late={} drop_in={}",
-                                stats.wet_mix,
-                                stats.ahead_samples as f64 / SR as f64 * 1000.0,
-                                stats.dropped_late_samples,
-                                stats.dropped_input_blocks,
-                            );
+                            let avg_1 = avg_opt(&t1);
+                            let avg_2 = avg_opt(&t2);
+                            let m1 = avg_1.map(|v| format!("{v:.1}ms")).unwrap_or_else(|| "-".to_string());
+                            let m2 = avg_2.map(|v| format!("{v:.1}ms")).unwrap_or_else(|| "-".to_string());
+                            let ahead_ms = stats.ahead_samples as f64 / SR as f64 * 1000.0;
+                            let summary = format!("1L {m1} | 2L {m2} | ahead {ahead_ms:.0}ms | fb {fb_pct:.1}%");
+
+                            {
+                                let mut st = sh_w.lock().unwrap();
+                                let kind = if !st.cfg.enabled {
+                                    TrayStatusKind::Bypass
+                                } else if last_err {
+                                    TrayStatusKind::Error
+                                } else if fb_pct >= 5.0 || stats.in_fallback {
+                                    TrayStatusKind::Fallback
+                                } else {
+                                    TrayStatusKind::Wet
+                                };
+                                st.status.kind = kind;
+                                st.status.summary = summary.clone();
+                                st.status.tooltip = format!("Voice Isolator: {summary}");
+                                if avg_1.is_some() {
+                                    st.status.avg_1l_ms = avg_1;
+                                }
+                                if avg_2.is_some() {
+                                    st.status.avg_2l_ms = avg_2;
+                                }
+                                st.status.ahead_ms = ahead_ms;
+                                st.status.fallback_pct = fb_pct;
+                                st.status.wet_mix = stats.wet_mix;
+                                st.status.dropped_late = stats.dropped_late_samples;
+                                st.status.dropped_in = stats.dropped_input_blocks;
+                                if !last_err && st.status.last_error.as_deref().map(|s| s.starts_with("推論")).unwrap_or(false) {
+                                    st.status.last_error = None;
+                                }
+                            }
+
+                            if last_print.elapsed() >= Duration::from_secs(2) {
+                                last_print = Instant::now();
+                                println!(
+                                    "[status] in={in_db:5.1}dB out={out_db:5.1}dB | 1L={m1} 2L={m2} (budget={budget_ms:.0}ms) | mix={:.2} ahead={ahead_ms:.0}ms | fb={fb_pct:.1}% late={} drop_in={}",
+                                    stats.wet_mix,
+                                    stats.dropped_late_samples,
+                                    stats.dropped_input_blocks,
+                                );
+                                t1.clear();
+                                t2.clear();
+                            }
                         }
                     }
                 })?,
@@ -205,7 +333,7 @@ fn main() -> Result<()> {
         SR,
         cfg.block_frames,
         delay_samples as f64 / SR as f64 * 1000.0,
-        if cli_mode { "cli" } else { "tray" }
+        if cli_mode { "cli" } else { "gui" }
     );
 
     if cli_mode {
@@ -219,10 +347,48 @@ fn main() -> Result<()> {
             }
         }
     } else {
-        run_tray_loop(Arc::clone(&shared))?;
+        // Start Win32 system tray on a dedicated background thread
+        let sh_tray = Arc::clone(&shared);
+        let tray_handle = thread::Builder::new()
+            .name("tray-ui".to_string())
+            .spawn(move || {
+                if let Err(e) = run_tray_loop(sh_tray) {
+                    eprintln!("[tray] error: {e:#}");
+                }
+            })?;
+
+        let icon_rgba = include_bytes!("../assets/icon.rgba").to_vec();
+        let icon = egui::IconData {
+            rgba: icon_rgba,
+            width: 64,
+            height: 64,
+        };
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("Voice Isolator")
+                .with_icon(Arc::new(icon))
+                .with_inner_size([480.0, 820.0])
+                .with_resizable(false)
+                .with_maximize_button(false)
+                .with_visible(!start_minimized),
+            ..Default::default()
+        };
+        let sh_gui = Arc::clone(&shared);
+        let gui_res = eframe::run_native(
+            "Voice Isolator",
+            options,
+            Box::new(move |cc| Ok(Box::new(VoiceIsolatorApp::new(cc, sh_gui)))),
+        );
         stop.store(true, Ordering::SeqCst);
+        let _ = tray_handle.join();
+        if let Err(e) = gui_res {
+            eprintln!("[gui] error: {e}");
+        }
     }
 
+    if let Some(mut ms) = shared.lock().unwrap().monitor_stream.take() {
+        ms.stop();
+    }
     if let Some(mut s) = shared.lock().unwrap().stream.take() {
         s.stop();
     }
@@ -232,33 +398,103 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn avg_str(v: &[f64]) -> String {
+fn avg_opt(v: &[f64]) -> Option<f64> {
     if v.is_empty() {
-        "-".to_string()
+        None
     } else {
-        let m: f64 = v.iter().sum::<f64>() / v.len() as f64;
-        format!("{m:.1}ms")
+        Some(v.iter().sum::<f64>() / v.len() as f64)
     }
 }
 
 fn resolve_model_path(configured: &str) -> PathBuf {
+    // Prefer bundled standalone model next to the executable (dist/VoiceIsolator/model/)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for rel in ["model/model_f8_fp32w.onnx", "model/model_f8.onnx"] {
+                let candidate = dir.join(rel);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
     let p = PathBuf::from(configured);
     if p.is_file() {
+        // Automatically prefer bit-exact FP32-weight folded model if present alongside model_f8.onnx
+        if p.file_name().and_then(|n| n.to_str()) == Some("model_f8.onnx") {
+            let fp32w = p.with_file_name("model_f8_fp32w.onnx");
+            if fp32w.is_file() {
+                return fp32w;
+            }
+        }
         return p;
     }
-    let alt = PathBuf::from("model/unrolled/model_f8.onnx");
-    if alt.is_file() {
-        return alt;
+    for rel in [
+        "model/unrolled/model_f8_fp32w.onnx",
+        "../model/unrolled/model_f8_fp32w.onnx",
+        "model/unrolled/model_f8.onnx",
+        "../model/unrolled/model_f8.onnx",
+    ] {
+        let alt = PathBuf::from(rel);
+        if alt.is_file() {
+            return alt;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                for rel in [
+                    "model/unrolled/model_f8_fp32w.onnx",
+                    "model/unrolled/model_f8.onnx",
+                ] {
+                    let candidate = dir.join(rel);
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
     }
     p
 }
 
 fn find_runtime_dll_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let bases = [
-        PathBuf::from("..\\.venv\\Lib\\site-packages"),
+    // Prefer bundled standalone runtime DLLs next to the executable (dist/VoiceIsolator/runtime/)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("runtime");
+            if bundled.is_dir() {
+                let resolved = if let Ok(abs) = std::fs::canonicalize(&bundled) {
+                    let s = abs.to_string_lossy();
+                    let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+                    PathBuf::from(clean)
+                } else {
+                    bundled
+                };
+                dirs.push(resolved);
+            }
+        }
+    }
+    let mut bases = vec![
         PathBuf::from(".venv\\Lib\\site-packages"),
+        PathBuf::from("..\\.venv\\Lib\\site-packages"),
     ];
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                bases.push(dir.join(".venv\\Lib\\site-packages"));
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
     for base in bases {
         for rel in [
             "onnxruntime/capi",
@@ -267,15 +503,72 @@ fn find_runtime_dll_dirs() -> Vec<PathBuf> {
         ] {
             let p = base.join(rel);
             if p.is_dir() {
-                if let Ok(abs) = std::fs::canonicalize(&p) {
+                let resolved = if let Ok(abs) = std::fs::canonicalize(&p) {
                     let s = abs.to_string_lossy();
                     let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
-                    dirs.push(PathBuf::from(clean));
+                    PathBuf::from(clean)
                 } else {
-                    dirs.push(p);
+                    p
+                };
+                if !dirs.contains(&resolved) {
+                    dirs.push(resolved);
                 }
             }
         }
     }
     dirs
 }
+
+#[cfg(windows)]
+fn acquire_single_instance_mutex() -> Option<isize> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\VoiceIsolatorWinSingleInstance")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            return None;
+        }
+        Some(handle.0 as isize)
+    }
+}
+
+#[cfg(windows)]
+fn focus_existing_window() {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(None, w!("Voice Isolator")) {
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn acquire_single_instance_mutex() -> Option<isize> {
+    Some(1)
+}
+
+#[cfg(not(windows))]
+fn focus_existing_window() {}
+
+#[cfg(windows)]
+fn attach_parent_console_if_needed() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(u32::MAX); // ATTACH_PARENT_PROCESS
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_needed() {}

@@ -6,8 +6,10 @@
 //! - Capture thread pushes mono audio into `DryFallbackBridge` and plays out time-aligned
 //!   dry/wet samples on the render thread without ever blocking on GPU inference.
 
+use crate::config::AudioParams;
 use crate::fallback_bridge::{DryFallbackBridge, HOP, SR};
 use anyhow::{anyhow, Result};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -30,6 +32,7 @@ use windows::core::w;
 
 #[derive(Debug, Clone)]
 pub struct AudioDeviceInfo {
+    #[allow(dead_code)]
     pub id: String,
     pub name: String,
 }
@@ -105,16 +108,194 @@ fn make_float32_format(channels: u16, sample_rate: u32) -> WAVEFORMATEX {
     }
 }
 
+/// Bounded non-blocking buffer feeding an optional monitor (loopback) render device.
+/// Always uses `try_lock()` on the producer side so the main mic -> VB-Cable stream
+/// can never block or glitch even if the monitor device disconnects or stalls.
+pub struct MonitorSink {
+    active: AtomicBool,
+    buf: Mutex<VecDeque<f32>>,
+}
+
+impl MonitorSink {
+    pub fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            buf: Mutex::new(VecDeque::with_capacity(SR / 4)),
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::SeqCst);
+        if !active {
+            if let Ok(mut q) = self.buf.try_lock() {
+                q.clear();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn push_try(&self, samples: &[f32]) {
+        if !self.is_active() || samples.is_empty() {
+            return;
+        }
+        const MAX_SAMPLES: usize = SR / 5; // 200ms max latency cap
+        if let Ok(mut q) = self.buf.try_lock() {
+            for &s in samples {
+                q.push_back(s);
+            }
+            if q.len() > MAX_SAMPLES {
+                let drop_n = q.len() - MAX_SAMPLES;
+                q.drain(..drop_n);
+            }
+        }
+    }
+
+    pub fn pop_into(&self, out: &mut [f32]) -> usize {
+        if let Ok(mut q) = self.buf.lock() {
+            let n = out.len().min(q.len());
+            for slot in &mut out[..n] {
+                *slot = q.pop_front().unwrap_or(0.0);
+            }
+            n
+        } else {
+            0
+        }
+    }
+}
+
+pub struct MonitorStream {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    sink: Arc<MonitorSink>,
+}
+
+impl MonitorStream {
+    pub fn start(
+        sink: Arc<MonitorSink>,
+        params: Arc<AudioParams>,
+        device_filter: Option<String>,
+    ) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let sink_t = Arc::clone(&sink);
+        sink.set_active(true);
+
+        let handle = thread::Builder::new()
+            .name("wasapi-monitor".to_string())
+            .spawn(move || {
+                if let Err(e) = run_monitor_loop(stop_t, sink_t, params, device_filter.as_deref()) {
+                    eprintln!("[monitor] Stream error: {e:#}");
+                }
+            })?;
+
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+            sink,
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.sink.set_active(false);
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for MonitorStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_monitor_loop(
+    stop: Arc<AtomicBool>,
+    sink: Arc<MonitorSink>,
+    params: Arc<AudioParams>,
+    device_filter: Option<&str>,
+) -> Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let result = (|| -> Result<()> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let (out_dev, out_name) = find_device(&enumerator, false, device_filter)?;
+            println!("[monitor] Output: {out_name}");
+
+            let out_client: IAudioClient = out_dev.Activate(CLSCTX_ALL, None)?;
+            let out_fmt = make_float32_format(2, SR as u32);
+            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            let buf_duration_100ns = 200_000i64; // 20ms WASAPI ring for lower latency
+
+            out_client
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buf_duration_100ns, 0, &out_fmt, None)
+                .map_err(|e| anyhow!("monitor Initialize failed: {e}"))?;
+
+            let out_buf_frames = out_client.GetBufferSize()?;
+            let render: IAudioRenderClient = out_client.GetService()?;
+
+            let prime_ptr = render.GetBuffer(out_buf_frames)?;
+            std::ptr::write_bytes(prime_ptr, 0, (out_buf_frames as usize) * 2 * 4);
+            render.ReleaseBuffer(out_buf_frames, 0)?;
+
+            out_client.Start()?;
+            let mut mono_buf = vec![0.0_f32; HOP * 4];
+
+            while !stop.load(Ordering::Relaxed) {
+                let padding = out_client.GetCurrentPadding()?;
+                let space = out_buf_frames.saturating_sub(padding) as usize;
+                if space == 0 {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                if mono_buf.len() < space {
+                    mono_buf.resize(space, 0.0);
+                }
+                let got = sink.pop_into(&mut mono_buf[..space]);
+                if got == 0 {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                let vol = params.monitor_volume();
+                let out_ptr = render.GetBuffer(got as u32)?;
+                let dst = std::slice::from_raw_parts_mut(out_ptr as *mut f32, got * 2);
+                for i in 0..got {
+                    let s = (mono_buf[i] * vol).clamp(-1.0, 1.0);
+                    dst[i * 2] = s;
+                    dst[i * 2 + 1] = s;
+                }
+                render.ReleaseBuffer(got as u32, 0)?;
+            }
+
+            let _ = out_client.Stop();
+            Ok(())
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
 pub struct WasapiDuplexStream {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    #[allow(dead_code)]
     pub input_name: String,
+    #[allow(dead_code)]
     pub output_name: String,
 }
 
 impl WasapiDuplexStream {
     pub fn start(
         bridge: Arc<Mutex<DryFallbackBridge>>,
+        params: Arc<AudioParams>,
+        monitor_sink: Arc<MonitorSink>,
         input_name_filter: Option<String>,
         output_name_filter: Option<String>,
     ) -> Result<Self> {
@@ -137,7 +318,14 @@ impl WasapiDuplexStream {
         let handle = thread::Builder::new()
             .name("wasapi-duplex".to_string())
             .spawn(move || {
-                if let Err(e) = run_duplex_loop(stop_t, bridge, in_f.as_deref(), out_f.as_deref()) {
+                if let Err(e) = run_duplex_loop(
+                    stop_t,
+                    bridge,
+                    params,
+                    monitor_sink,
+                    in_f.as_deref(),
+                    out_f.as_deref(),
+                ) {
                     eprintln!("[wasapi] Fatal stream error: {e:#}");
                 }
             })?;
@@ -167,6 +355,8 @@ impl Drop for WasapiDuplexStream {
 fn run_duplex_loop(
     stop: Arc<AtomicBool>,
     bridge: Arc<Mutex<DryFallbackBridge>>,
+    params: Arc<AudioParams>,
+    monitor_sink: Arc<MonitorSink>,
     input_filter: Option<&str>,
     output_filter: Option<&str>,
 ) -> Result<()> {
@@ -189,7 +379,7 @@ fn run_duplex_loop(
             let in_fmt = make_float32_format(2, SR as u32);
             let out_fmt = make_float32_format(2, SR as u32);
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            let buf_duration_100ns = 400_000i64; // 40ms ring inside WASAPI
+            let buf_duration_100ns = 200_000i64; // 20ms ring inside WASAPI for lower latency
 
             in_client
                 .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buf_duration_100ns, 0, &in_fmt, None)
@@ -212,11 +402,16 @@ fn run_duplex_loop(
 
             let mut mono_in = vec![0.0_f32; HOP * 4];
             let mut mono_out = vec![0.0_f32; HOP * 4];
+            let mut gate_env = 1.0_f32;
+            let mut gate_hold = 0usize;
+            const GATE_HOLD_SAMPLES: usize = SR / 8; // 125ms hold
+            const GATE_ATTACK: f32 = 0.015; // fast open (~1.5ms)
+            const GATE_RELEASE: f32 = 0.00025; // smooth close (~80ms)
 
             while !stop.load(Ordering::Relaxed) {
                 let mut packet_len = capture.GetNextPacketSize()?;
                 if packet_len == 0 {
-                    thread::sleep(Duration::from_millis(2));
+                    thread::sleep(Duration::from_millis(1));
                     continue;
                 }
 
@@ -243,6 +438,37 @@ fn run_duplex_loop(
                         }
                         capture.ReleaseBuffer(frames_avail)?;
 
+                        // Apply input gain & optional simple noise gate (lock-free)
+                        let gain_db = params.input_gain_db();
+                        let gain_lin = 10.0_f32.powf(gain_db / 20.0);
+                        let gate_on = params.gate_enabled();
+                        let thresh_lin = 10.0_f32.powf(params.gate_threshold_db() / 20.0);
+                        let mut in_peak = 0.0_f32;
+                        for s in &mut mono_in[..n] {
+                            let gained = (*s * gain_lin).clamp(-1.0, 1.0);
+                            let a = gained.abs();
+                            if a > in_peak {
+                                in_peak = a;
+                            }
+                            if gate_on {
+                                if a >= thresh_lin {
+                                    gate_hold = GATE_HOLD_SAMPLES;
+                                } else if gate_hold > 0 {
+                                    gate_hold -= 1;
+                                }
+                                let target = if gate_hold > 0 { 1.0 } else { 0.0 };
+                                let coeff = if target > gate_env { GATE_ATTACK } else { GATE_RELEASE };
+                                gate_env += (target - gate_env) * coeff;
+                                *s = gained * gate_env;
+                            } else {
+                                gate_env = 1.0;
+                                gate_hold = 0;
+                                *s = gained;
+                            }
+                        }
+                        params.update_in_peak(in_peak);
+                        params.set_gate_open(!gate_on || gate_env > 0.15);
+
                         // Run non-blocking timestamped bridge (dry/wet crossfade)
                         if let Ok(mut br) = bridge.lock() {
                             br.process_block(&mono_in[..n], &mut mono_out[..n]);
@@ -250,7 +476,17 @@ fn run_duplex_loop(
                             mono_out[..n].copy_from_slice(&mono_in[..n]);
                         }
 
-                        // Write stereo output to render buffer
+                        // Write stereo output to render buffer & feed optional non-blocking monitor
+                        monitor_sink.push_try(&mono_out[..n]);
+                        let mut out_peak = 0.0_f32;
+                        for &s in &mono_out[..n] {
+                            let a = s.abs();
+                            if a > out_peak {
+                                out_peak = a;
+                            }
+                        }
+                        params.update_out_peak(out_peak);
+
                         let padding = out_client.GetCurrentPadding()?;
                         let space = out_buf_frames.saturating_sub(padding) as usize;
                         let write_n = n.min(space);
