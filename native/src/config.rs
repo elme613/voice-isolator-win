@@ -19,6 +19,10 @@ fn default_monitor_volume() -> f32 {
     0.8
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub input_device_name: Option<String>,
@@ -45,6 +49,9 @@ pub struct AppConfig {
     /// Crossfade overlap frames at KV reset: 0 = 1-lane (low VRAM), 40 = 2-lane 0.4s, 80 = 2-lane 0.8s.
     #[serde(default)]
     pub crossfade_frames: usize,
+    /// Enable CUDA Graph capture (auto-disabled if a previous launch hangs during warmup).
+    #[serde(default = "default_true")]
+    pub cuda_graph: bool,
 }
 
 impl Default for AppConfig {
@@ -65,6 +72,7 @@ impl Default for AppConfig {
             monitor_device_name: None,
             monitor_volume: default_monitor_volume(),
             crossfade_frames: 0,
+            cuda_graph: true,
         }
     }
 }

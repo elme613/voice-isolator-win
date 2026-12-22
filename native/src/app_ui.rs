@@ -1005,14 +1005,18 @@ impl eframe::App for VoiceIsolatorApp {
             .unwrap_or(true);
         if need_resize {
             self.last_auto_fit_h = Some(target_h);
-            let cur_w = ctx.screen_rect().width().max(720.0);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                cur_w, target_h,
+                860.0, target_h,
             )));
         }
 
-        // Smooth ~30 FPS refresh for responsive level meters & graph without wasting CPU/GPU
-        ctx.request_repaint_after(Duration::from_millis(33));
+        // Throttle repaints during GPU warmup so OpenGL doesn't contend with CUDA compilation.
+        let repaint_ms = if status.kind == TrayStatusKind::Loading {
+            200
+        } else {
+            33
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
 }
 

@@ -227,16 +227,46 @@ fn main() -> Result<()> {
                             }
                         };
 
+                        // If a previous launch died/hung during CUDA Graph warmup, automatically
+                        // fall back to standard CUDA EP (no CUDA Graph / no custom priority stream).
+                        let mut use_cuda_graph = cfg_w.cuda_graph;
+                        let mut use_hp_stream = cfg_w.high_priority_cuda_stream;
+                        let sentinel = cuda_graph_sentinel_path();
+                        if use_cuda_graph && sentinel.is_file() {
+                            append_startup_log(
+                                "AUTO-FALLBACK: previous launch did not finish CUDA Graph warmup; disabling cuda_graph & high_priority_cuda_stream",
+                            );
+                            use_cuda_graph = false;
+                            use_hp_stream = false;
+                            let _ = std::fs::remove_file(&sentinel);
+                            if let Ok(mut st) = sh_w.lock() {
+                                st.cfg.cuda_graph = false;
+                                st.cfg.high_priority_cuda_stream = false;
+                                let _ = st.cfg.save();
+                            }
+                        }
+                        if use_cuda_graph {
+                            if let Some(parent) = sentinel.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::write(&sentinel, "pending");
+                        }
+                        append_startup_log(&format!(
+                            "mode: cuda_graph={use_cuda_graph} high_priority_stream={use_hp_stream}"
+                        ));
+
                         let mut engine = match StreamingIsolatorEngine::new(
                             &model_path,
                             &dll_dirs,
                             cfg_w.block_frames,
                             cfg_w.lookahead_frames,
                             cfg_w.crossfade_frames,
-                            cfg_w.high_priority_cuda_stream,
+                            use_hp_stream,
+                            use_cuda_graph,
                             &mut on_progress,
                         ) {
                             Ok(e) => {
+                                let _ = std::fs::remove_file(&sentinel);
                                 append_startup_log("engine ready");
                                 e
                             }
@@ -522,6 +552,13 @@ fn startup_log_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("voice-isolator-win").join("startup.log")
+}
+
+fn cuda_graph_sentinel_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("voice-isolator-win").join("cuda_graph_pending")
 }
 
 fn reset_startup_log() {

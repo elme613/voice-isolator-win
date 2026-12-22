@@ -328,6 +328,7 @@ impl StreamingIsolatorEngine {
         lookahead_frames: usize,
         crossfade_frames: usize,
         high_priority_stream: bool,
+        enable_cuda_graph: bool,
         on_progress: &mut dyn FnMut(&str),
     ) -> Result<Self> {
         let la_idx = LOOKAHEADS
@@ -383,7 +384,7 @@ impl StreamingIsolatorEngine {
         let mut cuda_ep = ep::CUDA::default()
             .with_tf32(false)
             .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
-            .with_cuda_graph(true);
+            .with_cuda_graph(enable_cuda_graph);
         if high_priority_stream {
             cuda_ep = unsafe { cuda_ep.with_compute_stream(cuda_stream.raw_ptr() as *mut ()) };
         }
@@ -480,7 +481,12 @@ impl StreamingIsolatorEngine {
         }
         cuda_stream.synchronize()?;
 
-        on_progress("CUDA Graph 準備中（初回は時間がかかります）...");
+        let warmup_label = if enable_cuda_graph {
+            "CUDA Graph"
+        } else {
+            "CUDA 通常モード"
+        };
+        on_progress(&format!("{warmup_label} 準備中（初回は時間がかかります）..."));
         // Warmup CUDA graphs (1 lane = 2 graphs, 2 lanes = 4 graphs), then zero states cleanly.
         let tw = Instant::now();
         let n_graphs = lanes.len() * 2;
@@ -489,7 +495,7 @@ impl StreamingIsolatorEngine {
             for p_idx in 0..2 {
                 g_idx += 1;
                 on_progress(&format!(
-                    "CUDA Graph 準備中 ({g_idx}/{n_graphs} / lane{l_idx} p{p_idx})..."
+                    "{warmup_label} 準備中 ({g_idx}/{n_graphs} / lane{l_idx} p{p_idx})..."
                 ));
                 let tg = Instant::now();
                 let _ = session.run_binding_with_options(
@@ -498,7 +504,7 @@ impl StreamingIsolatorEngine {
                 )?;
                 cuda_stream.synchronize()?;
                 on_progress(&format!(
-                    "CUDA Graph {g_idx}/{n_graphs} 完了 ({:.2}s)",
+                    "{warmup_label} {g_idx}/{n_graphs} 完了 ({:.2}s)",
                     tg.elapsed().as_secs_f64()
                 ));
                 lane.parity ^= 1;
