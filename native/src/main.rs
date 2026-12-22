@@ -393,9 +393,9 @@ fn main() -> Result<()> {
             viewport: egui::ViewportBuilder::default()
                 .with_title("Voice Isolator")
                 .with_icon(Arc::new(icon))
-                .with_inner_size([860.0, 610.0])
-                .with_min_inner_size([720.0, 480.0])
-                .with_resizable(true)
+                .with_inner_size([860.0, 560.0])
+                .with_min_inner_size([720.0, 400.0])
+                .with_resizable(false)
                 .with_maximize_button(false)
                 .with_visible(!start_minimized),
             ..Default::default()
