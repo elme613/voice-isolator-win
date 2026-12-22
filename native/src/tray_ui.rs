@@ -11,6 +11,7 @@ use crate::audio_wasapi::{
 };
 use crate::config::{AppConfig, AudioParams};
 use crate::fallback_bridge::{DryFallbackBridge, HOP, N_FFT};
+use crate::updater::UpdateState;
 use anyhow::Result;
 use eframe::egui;
 use std::collections::VecDeque;
@@ -122,6 +123,7 @@ pub struct TrayShared {
     pub exit_req: Arc<AtomicBool>,
     pub egui_ctx: Option<egui::Context>,
     pub status: UiStatus,
+    pub update_state: UpdateState,
 }
 
 static TRAY_STATE: Mutex<Option<Arc<Mutex<TrayShared>>>> = Mutex::new(None);

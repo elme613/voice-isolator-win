@@ -11,6 +11,7 @@ mod fallback_bridge;
 mod ort_engine;
 mod stft;
 mod tray_ui;
+mod updater;
 
 use anyhow::Result;
 use app_ui::VoiceIsolatorApp;
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant};
 use tray_ui::{run_tray_loop, LatencyPoint, TrayShared, TrayStatusKind, UiStatus, MAX_LATENCY_HISTORY};
 
 fn main() -> Result<()> {
+    updater::cleanup_old_exe();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--list-devices") {
         attach_parent_console_if_needed();
@@ -154,7 +156,26 @@ fn main() -> Result<()> {
         exit_req,
         egui_ctx: None,
         status: init_status,
+        update_state: updater::UpdateState::Idle,
     }));
+
+    // Check GitHub Releases in the background for a newer exe-only update
+    {
+        let sh_upd = Arc::clone(&shared);
+        let _ = thread::Builder::new()
+            .name("update-check".to_string())
+            .spawn(move || {
+                if let Ok(Some(info)) = updater::check_for_update() {
+                    append_startup_log(&format!("update available: v{}", info.version));
+                    if let Ok(mut st) = sh_upd.lock() {
+                        st.update_state = updater::UpdateState::Available(info);
+                        if let Some(ctx) = &st.egui_ctx {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            });
+    }
 
     // Spawn model loader + GPU worker in background so the GUI opens instantaneously!
     let mut worker_handle = None;

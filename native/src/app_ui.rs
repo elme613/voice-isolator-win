@@ -13,9 +13,10 @@
 use crate::audio_wasapi::{list_devices, AudioDeviceInfo};
 use crate::config::{is_autostart_enabled, set_autostart_enabled};
 use crate::tray_ui::{
-    color_for_kind, restart_monitor, restart_stream, set_buffer_blocks, set_enabled,
+    color_for_kind, request_exit, restart_monitor, restart_stream, set_buffer_blocks, set_enabled,
     LatencyPoint, TrayShared, TrayStatusKind,
 };
+use crate::updater::{current_version, download_and_install, UpdateState};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke,
     StrokeKind, Vec2,
@@ -197,7 +198,7 @@ impl eframe::App for VoiceIsolatorApp {
         self.flush_config_if_dirty();
 
         // Snapshot shared state quickly so audio/worker threads never wait on UI rendering
-        let (enabled, cur_in, cur_out, cur_mon, mon_enabled, buf_blocks, gate_open, status) = {
+        let (enabled, cur_in, cur_out, cur_mon, mon_enabled, buf_blocks, gate_open, status, update_state) = {
             let st = self.shared.lock().unwrap();
             (
                 st.cfg.enabled,
@@ -208,6 +209,7 @@ impl eframe::App for VoiceIsolatorApp {
                 st.cfg.buffer_blocks.clamp(2, 4),
                 st.params.gate_open(),
                 st.status.clone(),
+                st.update_state.clone(),
             )
         };
 
@@ -273,12 +275,20 @@ impl eframe::App for VoiceIsolatorApp {
                             |ui| {
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.label(
-                                        RichText::new("Voice Isolator")
-                                            .size(19.0)
-                                            .strong()
-                                            .color(TEXT_PRIMARY),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(
+                                            RichText::new("Voice Isolator")
+                                                .size(19.0)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("v{}", current_version()))
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
                                     ui.allocate_ui_with_layout(
                                         Vec2::new(ui.available_width() - 100.0, 16.0),
                                         Layout::left_to_right(Align::Center),
@@ -316,6 +326,114 @@ impl eframe::App for VoiceIsolatorApp {
                                 });
                             },
                         );
+
+                        // Subtle Win11 update banner when a newer exe release is available
+                        match &update_state {
+                            UpdateState::Available(info) => {
+                                ui.add_space(6.0);
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(26, 46, 62))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 128, 176)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(ui.available_width(), 24.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "新しいバージョン v{} が利用可能です（exe のみ高速更新）",
+                                                        info.version
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(TEXT_PRIMARY),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        let btn = egui::Button::new(
+                                                            RichText::new("更新して再起動")
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(Color32::from_rgb(16, 16, 16)),
+                                                        )
+                                                        .fill(ACCENT)
+                                                        .corner_radius(CornerRadius::same(5))
+                                                        .min_size(Vec2::new(108.0, 22.0));
+                                                        if ui.add(btn).clicked() {
+                                                            let info_dl = info.clone();
+                                                            let sh_dl = Arc::clone(&self.shared);
+                                                            if let Ok(mut st) = sh_dl.lock() {
+                                                                st.update_state =
+                                                                    UpdateState::Downloading(
+                                                                        info_dl.version.clone(),
+                                                                    );
+                                                            }
+                                                            let _ = std::thread::Builder::new()
+                                                                .name("exe-updater".to_string())
+                                                                .spawn(move || {
+                                                                    match download_and_install(
+                                                                        &info_dl,
+                                                                    ) {
+                                                                        Ok(()) => {
+                                                                            request_exit(&sh_dl);
+                                                                        }
+                                                                        Err(e) => {
+                                                                            if let Ok(mut st) =
+                                                                                sh_dl.lock()
+                                                                            {
+                                                                                st.update_state = UpdateState::Failed(format!(
+                                                                                    "更新に失敗しました: {e:#}"
+                                                                                ));
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                });
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                            }
+                            UpdateState::Downloading(ver) => {
+                                ui.add_space(6.0);
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(26, 46, 62))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 128, 176)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "v{} をダウンロード中... 完了後に自動再起動します",
+                                                ver
+                                            ))
+                                            .size(11.5)
+                                            .color(ACCENT),
+                                        );
+                                    });
+                            }
+                            UpdateState::Failed(msg) => {
+                                ui.add_space(6.0);
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(64, 34, 37))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(160, 74, 82)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(msg)
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(255, 200, 204)),
+                                        );
+                                    });
+                            }
+                            UpdateState::Idle => {}
+                        }
 
                         if let Some(err) = &status.last_error {
                             ui.add_space(6.0);
