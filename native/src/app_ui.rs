@@ -223,7 +223,7 @@ impl eframe::App for VoiceIsolatorApp {
             TrayStatusKind::Error => "エラー",
         };
 
-        // Footer bar (autostart checkbox moved to bottom-right where exit button was)
+        // Footer bar (left: update check status, right: autostart checkbox)
         let footer_resp = egui::TopBottomPanel::bottom("footer")
             .frame(
                 egui::Frame::new()
@@ -234,23 +234,40 @@ impl eframe::App for VoiceIsolatorApp {
             .show(ctx, |ui| {
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), 24.0),
-                    Layout::right_to_left(Align::Center),
+                    Layout::left_to_right(Align::Center),
                     |ui| {
-                        if ui
-                            .checkbox(
-                                &mut self.autostart,
-                                RichText::new("Windows 起動時に自動起動（トレイ格納）")
-                                    .size(11.5)
-                                    .color(TEXT_SECONDARY),
-                            )
-                            .changed()
-                        {
-                            if let Err(e) = set_autostart_enabled(self.autostart) {
-                                self.autostart = !self.autostart;
-                                let mut st = self.shared.lock().unwrap();
-                                st.status.last_error = Some(format!("自動起動設定エラー: {e}"));
+                        let (upd_text, upd_color) = match &update_state {
+                            UpdateState::Checking => ("チェック中...".to_string(), TEXT_MUTED),
+                            UpdateState::UpToDate => ("最新".to_string(), COL_OK),
+                            UpdateState::Available(info) => {
+                                (format!("更新あり (v{})", info.version), ACCENT)
                             }
-                        }
+                            UpdateState::Downloading(ver) => {
+                                (format!("更新中 (v{})...", ver), ACCENT)
+                            }
+                            UpdateState::Failed(_) => ("更新失敗".to_string(), COL_ERR),
+                            UpdateState::CheckFailed => ("チェック失敗".to_string(), COL_WARN),
+                        };
+                        ui.label(RichText::new(upd_text).size(11.5).color(upd_color));
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.autostart,
+                                    RichText::new("Windows 起動時に自動起動（トレイ格納）")
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .changed()
+                            {
+                                if let Err(e) = set_autostart_enabled(self.autostart) {
+                                    self.autostart = !self.autostart;
+                                    let mut st = self.shared.lock().unwrap();
+                                    st.status.last_error =
+                                        Some(format!("自動起動設定エラー: {e}"));
+                                }
+                            }
+                        });
                     },
                 );
             });
@@ -432,7 +449,9 @@ impl eframe::App for VoiceIsolatorApp {
                                         );
                                     });
                             }
-                            UpdateState::Idle => {}
+                            UpdateState::Checking
+                            | UpdateState::UpToDate
+                            | UpdateState::CheckFailed => {}
                         }
 
                         if let Some(err) = &status.last_error {

@@ -156,7 +156,7 @@ fn main() -> Result<()> {
         exit_req,
         egui_ctx: None,
         status: init_status,
-        update_state: updater::UpdateState::Idle,
+        update_state: updater::UpdateState::Checking,
     }));
 
     // Check GitHub Releases in the background for a newer exe-only update
@@ -165,13 +165,24 @@ fn main() -> Result<()> {
         let _ = thread::Builder::new()
             .name("update-check".to_string())
             .spawn(move || {
-                if let Ok(Some(info)) = updater::check_for_update() {
-                    append_startup_log(&format!("update available: v{}", info.version));
-                    if let Ok(mut st) = sh_upd.lock() {
-                        st.update_state = updater::UpdateState::Available(info);
-                        if let Some(ctx) = &st.egui_ctx {
-                            ctx.request_repaint();
-                        }
+                let next_state = match updater::check_for_update() {
+                    Ok(Some(info)) => {
+                        append_startup_log(&format!("update available: v{}", info.version));
+                        updater::UpdateState::Available(info)
+                    }
+                    Ok(None) => {
+                        append_startup_log("update check: up to date");
+                        updater::UpdateState::UpToDate
+                    }
+                    Err(e) => {
+                        append_startup_log(&format!("update check failed: {e:#}"));
+                        updater::UpdateState::CheckFailed
+                    }
+                };
+                if let Ok(mut st) = sh_upd.lock() {
+                    st.update_state = next_state;
+                    if let Some(ctx) = &st.egui_ctx {
+                        ctx.request_repaint();
                     }
                 }
             });

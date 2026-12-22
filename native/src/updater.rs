@@ -24,10 +24,12 @@ pub struct UpdateInfo {
 
 #[derive(Debug, Clone)]
 pub enum UpdateState {
-    Idle,
+    Checking,
+    UpToDate,
     Available(UpdateInfo),
     Downloading(String),
     Failed(String),
+    CheckFailed,
 }
 
 pub fn current_version() -> &'static str {
