@@ -161,14 +161,16 @@ pub fn download_and_install(info: &UpdateInfo) -> Result<()> {
         return Err(e).context("Failed to place new executable");
     }
 
-    // Spawn a tiny detached helper to wait 2s (so mutex/audio/GPU release) and start the new exe.
-    let mut relaunch = Command::new("cmd.exe");
+    // Spawn a tiny detached PowerShell helper to wait 2s (so mutex/audio/GPU release)
+    // and start the new exe cleanly without cmd.exe quote-escaping issues.
+    let escaped = exe.display().to_string().replace('\'', "''");
+    let mut relaunch = Command::new("powershell.exe");
     relaunch.args([
-        "/C",
-        &format!(
-            "ping 127.0.0.1 -n 3 > nul & start \"\" \"{}\"",
-            exe.display()
-        ),
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        &format!("Start-Sleep -Seconds 2; Start-Process -FilePath '{escaped}'"),
     ]);
     #[cfg(windows)]
     {
