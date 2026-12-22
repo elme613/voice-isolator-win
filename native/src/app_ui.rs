@@ -214,7 +214,7 @@ impl eframe::App for VoiceIsolatorApp {
         let (sr, sg, sb) = color_for_kind(status.kind);
         let status_color = Color32::from_rgb(sr, sg, sb);
         let status_label = match status.kind {
-            TrayStatusKind::Loading => "モデル読込中...",
+            TrayStatusKind::Loading => status.summary.as_str(),
             TrayStatusKind::Wet => "稼働中 (AIノイズ除去)",
             TrayStatusKind::Fallback => "フォールバック (生マイク)",
             TrayStatusKind::Bypass => "バイパス (OFF)",

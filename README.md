@@ -13,7 +13,9 @@ Python や Rust のインストールは不要です。
 
 ### 動作環境
 - Windows 10 / 11 (64bit)
-- NVIDIA GPU（RTX 系推奨 / CUDA 13 対応ドライバ）
+- NVIDIA GPU（RTX 系推奨 / **CUDA 13 対応の最新ドライバ推奨**）
+- 初回起動時は GPU 最適化（CUDA Graph 準備・カーネル生成）のため、環境によっては数十秒かかる場合があります
+- 起動に失敗・停止する場合は `%APPDATA%\voice-isolator-win\startup.log` に起動ログが出力されます
 - Discord 等へ処理後のマイク音声を渡す場合は [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) などの仮想マイクドライバを別途インストールしてください
 
 ## 主な特徴

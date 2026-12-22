@@ -328,6 +328,7 @@ impl StreamingIsolatorEngine {
         lookahead_frames: usize,
         crossfade_frames: usize,
         high_priority_stream: bool,
+        on_progress: &mut dyn FnMut(&str),
     ) -> Result<Self> {
         let la_idx = LOOKAHEADS
             .iter()
@@ -340,6 +341,7 @@ impl StreamingIsolatorEngine {
             bail!("crossfade_frames must be smaller than CAPACITY ({CAPACITY})");
         }
 
+        on_progress("DLL / ORT 初期化中...");
         // Initialize DLL search paths and ORT environment once per process so hot-reloading
         // the engine (e.g., switching 1-lane <-> 2-lane) works reliably.
         static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
@@ -370,6 +372,7 @@ impl StreamingIsolatorEngine {
             built
         };
 
+        on_progress("CUDA Stream 作成中...");
         let cuda_stream = HighPriorityCudaStream::new(dll_dirs)
             .context("Failed to create high-priority CUDA stream")?;
         println!(
@@ -384,6 +387,7 @@ impl StreamingIsolatorEngine {
             cuda_ep = unsafe { cuda_ep.with_compute_stream(cuda_stream.raw_ptr() as *mut ()) };
         }
 
+        on_progress("モデル読込中...");
         let t0 = Instant::now();
         let mut session = Session::builder(&env)
             .map_err(|e| anyhow::anyhow!("Session::builder failed: {e}"))?
@@ -399,6 +403,7 @@ impl StreamingIsolatorEngine {
             t0.elapsed().as_secs_f64()
         );
 
+        on_progress("CUDA バッファ確保中...");
         let cuda_mem = MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?;
         let cuda_alloc = Allocator::new(&session, cuda_mem)?;
 
@@ -474,6 +479,7 @@ impl StreamingIsolatorEngine {
         }
         cuda_stream.synchronize()?;
 
+        on_progress("CUDA Graph 準備中（初回は時間がかかります）...");
         // Warmup CUDA graphs (1 lane = 2 graphs, 2 lanes = 4 graphs), then zero states cleanly.
         let tw = Instant::now();
         for lane in &mut lanes {

@@ -168,52 +168,84 @@ fn main() -> Result<()> {
             thread::Builder::new()
                 .name("gpu-worker".to_string())
                 .spawn(move || {
-                    let model_path = resolve_model_path(&cfg_w.model_path);
-                    let dll_dirs = find_runtime_dll_dirs();
-                    println!("[app] Model: {}", model_path.display());
+                    reset_startup_log();
+                    let sh_panic = Arc::clone(&sh_w);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let exe_str = std::env::current_exe()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| "<unknown>".to_string());
+                        append_startup_log(&format!("exe={exe_str}"));
 
-                    let mut engine = match StreamingIsolatorEngine::new(
-                        &model_path,
-                        &dll_dirs,
-                        cfg_w.block_frames,
-                        cfg_w.lookahead_frames,
-                        cfg_w.crossfade_frames,
-                        cfg_w.high_priority_cuda_stream,
-                    ) {
-                        Ok(e) => e,
-                        Err(e) => {
-                            eprintln!("[app] Failed to load ONNX engine: {e:#}");
-                            let mut st = sh_w.lock().unwrap();
-                            st.status.kind = TrayStatusKind::Error;
-                            st.status.summary = "モデル読込エラー".to_string();
-                            st.status.tooltip = "Voice Isolator: Model load error".to_string();
-                            st.status.last_error = Some(format!("モデル読込失敗: {e:#}"));
-                            return;
-                        }
-                    };
+                        let model_path = resolve_model_path(&cfg_w.model_path);
+                        let dll_dirs = find_runtime_dll_dirs();
+                        println!("[app] Model: {}", model_path.display());
+                        append_startup_log(&format!(
+                            "model={} exists={}",
+                            model_path.display(),
+                            model_path.is_file()
+                        ));
+                        append_startup_log(&format!("dll_dirs={dll_dirs:?}"));
 
-                    {
-                        let mut st = sh_w.lock().unwrap();
-                        st.status.kind = if st.cfg.enabled {
-                            TrayStatusKind::Wet
-                        } else {
-                            TrayStatusKind::Bypass
+                        let sh_prog = Arc::clone(&sh_w);
+                        let mut on_progress = |msg: &str| {
+                            append_startup_log(&format!("stage: {msg}"));
+                            if let Ok(mut st) = sh_prog.lock() {
+                                st.status.summary = msg.to_string();
+                                st.status.tooltip = format!("Voice Isolator: {msg}");
+                            }
                         };
-                        st.status.summary = "準備完了".to_string();
-                        st.status.tooltip = "Voice Isolator: Ready".to_string();
-                        st.status.avg_1l_ms = None;
-                        st.status.avg_2l_ms = None;
-                    }
 
-                    let mut stream_offset = 0i64;
-                    let mut expected_in_pos: Option<i64> = None;
-                    let mut t1 = Vec::<f64>::new();
-                    let mut t2 = Vec::<f64>::new();
-                    let mut last_ui_update = Instant::now();
-                    let mut last_print = Instant::now();
-                    let mut last_err: bool;
+                        let mut engine = match StreamingIsolatorEngine::new(
+                            &model_path,
+                            &dll_dirs,
+                            cfg_w.block_frames,
+                            cfg_w.lookahead_frames,
+                            cfg_w.crossfade_frames,
+                            cfg_w.high_priority_cuda_stream,
+                            &mut on_progress,
+                        ) {
+                            Ok(e) => {
+                                append_startup_log("engine ready");
+                                e
+                            }
+                            Err(e) => {
+                                let err_msg = format!("モデル読込失敗: {e:#}");
+                                eprintln!("[app] Failed to load ONNX engine: {e:#}");
+                                append_startup_log(&format!("ERROR: {err_msg}"));
+                                let mut st = sh_w.lock().unwrap();
+                                st.status.kind = TrayStatusKind::Error;
+                                st.status.summary = "モデル読込エラー".to_string();
+                                st.status.tooltip = "Voice Isolator: Model load error".to_string();
+                                st.status.last_error = Some(format!(
+                                    "{err_msg}\n(ログ: {})",
+                                    startup_log_path().display()
+                                ));
+                                return;
+                            }
+                        };
 
-                    while !stop_w.load(Ordering::Relaxed) {
+                        {
+                            let mut st = sh_w.lock().unwrap();
+                            st.status.kind = if st.cfg.enabled {
+                                TrayStatusKind::Wet
+                            } else {
+                                TrayStatusKind::Bypass
+                            };
+                            st.status.summary = "準備完了".to_string();
+                            st.status.tooltip = "Voice Isolator: Ready".to_string();
+                            st.status.avg_1l_ms = None;
+                            st.status.avg_2l_ms = None;
+                        }
+
+                        let mut stream_offset = 0i64;
+                        let mut expected_in_pos: Option<i64> = None;
+                        let mut t1 = Vec::<f64>::new();
+                        let mut t2 = Vec::<f64>::new();
+                        let mut last_ui_update = Instant::now();
+                        let mut last_print = Instant::now();
+                        let mut last_err: bool;
+
+                        while !stop_w.load(Ordering::Relaxed) {
                         let block = match br_w.lock().ok().and_then(|b| b.pop_input_block()) {
                             Some(b) => b,
                             None => {
@@ -348,6 +380,26 @@ fn main() -> Result<()> {
                             }
                         }
                     }
+                    }));
+                    if let Err(payload) = res {
+                        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                            (*s).to_string()
+                        } else if let Some(s) = payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            "unknown panic".to_string()
+                        };
+                        append_startup_log(&format!("PANIC: {msg}"));
+                        if let Ok(mut st) = sh_panic.lock() {
+                            st.status.kind = TrayStatusKind::Error;
+                            st.status.summary = "内部エラー (panic)".to_string();
+                            st.status.tooltip = "Voice Isolator: Internal error".to_string();
+                            st.status.last_error = Some(format!(
+                                "内部エラーが発生しました: {msg}\n(ログ: {})",
+                                startup_log_path().display()
+                            ));
+                        }
+                    }
                 })?,
         );
     } else {
@@ -430,6 +482,36 @@ fn avg_opt(v: &[f64]) -> Option<f64> {
         None
     } else {
         Some(v.iter().sum::<f64>() / v.len() as f64)
+    }
+}
+
+fn startup_log_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("voice-isolator-win").join("startup.log")
+}
+
+fn reset_startup_log() {
+    let path = startup_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, "[startup] begin\n");
+}
+
+fn append_startup_log(line: &str) {
+    use std::io::Write;
+    let path = startup_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{line}");
     }
 }
 
