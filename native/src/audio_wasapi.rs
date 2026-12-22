@@ -379,23 +379,26 @@ fn run_duplex_loop(
             let in_fmt = make_float32_format(2, SR as u32);
             let out_fmt = make_float32_format(2, SR as u32);
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            let buf_duration_100ns = 200_000i64; // 20ms ring inside WASAPI for lower latency
+            let in_buf_duration_100ns = 200_000i64; // 20ms capture ring for low latency
+            let out_buf_duration_100ns = 500_000i64; // 50ms render ring to absorb load jitter & clock drift
 
             in_client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buf_duration_100ns, 0, &in_fmt, None)
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, in_buf_duration_100ns, 0, &in_fmt, None)
                 .map_err(|e| anyhow!("input Initialize failed: {e}"))?;
             out_client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buf_duration_100ns, 0, &out_fmt, None)
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, out_buf_duration_100ns, 0, &out_fmt, None)
                 .map_err(|e| anyhow!("output Initialize failed: {e}"))?;
 
             let out_buf_frames = out_client.GetBufferSize()?;
             let capture: IAudioCaptureClient = in_client.GetService()?;
             let render: IAudioRenderClient = out_client.GetService()?;
 
-            // Prime render buffer with silence so playback starts glitch-free
-            let prime_ptr = render.GetBuffer(out_buf_frames)?;
-            std::ptr::write_bytes(prime_ptr, 0, (out_buf_frames as usize) * 2 * 4);
-            render.ReleaseBuffer(out_buf_frames, 0)?;
+            // Prime render buffer to HALF capacity (~25ms) so clock drift has symmetric headroom
+            // (priming to 100% leaves zero headroom against an ever-so-slightly faster input clock).
+            let prime_frames = (out_buf_frames / 2).max(1);
+            let prime_ptr = render.GetBuffer(prime_frames)?;
+            std::ptr::write_bytes(prime_ptr, 0, (prime_frames as usize) * 2 * 4);
+            render.ReleaseBuffer(prime_frames, 0)?;
 
             in_client.Start()?;
             out_client.Start()?;
@@ -489,14 +492,50 @@ fn run_duplex_loop(
 
                         let padding = out_client.GetCurrentPadding()?;
                         let space = out_buf_frames.saturating_sub(padding) as usize;
-                        let write_n = n.min(space);
+                        let high_wm = (out_buf_frames as usize) * 3 / 4; // >75% full -> shrink by 1 sample
+                        let low_wm = (out_buf_frames as usize) / 4;      // <25% full -> stretch by 1 sample
+
+                        // Soft clock-drift compensation via linear interpolation (+1/-1 sample per packet).
+                        // Eliminates audible hard drops when input (e.g. AG06) and virtual output (VB-Cable)
+                        // run on slightly different clocks.
+                        let target_n = if n >= 2 {
+                            let pad_u = padding as usize;
+                            if pad_u > high_wm {
+                                n - 1
+                            } else if pad_u < low_wm && n + 1 <= space {
+                                n + 1
+                            } else {
+                                n
+                            }
+                        } else {
+                            n
+                        };
+                        let write_n = target_n.min(space);
                         if write_n > 0 {
                             let out_ptr = render.GetBuffer(write_n as u32)?;
                             let dst = std::slice::from_raw_parts_mut(out_ptr as *mut f32, write_n * 2);
-                            for i in 0..write_n {
-                                let s = mono_out[i];
-                                dst[i * 2] = s;
-                                dst[i * 2 + 1] = s;
+                            if write_n == n {
+                                for i in 0..write_n {
+                                    let s = mono_out[i].clamp(-1.0, 1.0);
+                                    dst[i * 2] = s;
+                                    dst[i * 2 + 1] = s;
+                                }
+                            } else {
+                                let step = if write_n > 1 {
+                                    (n - 1) as f32 / (write_n - 1) as f32
+                                } else {
+                                    0.0
+                                };
+                                for i in 0..write_n {
+                                    let pos = i as f32 * step;
+                                    let idx = (pos as usize).min(n - 1);
+                                    let frac = pos - idx as f32;
+                                    let next = (idx + 1).min(n - 1);
+                                    let s = (mono_out[idx] + (mono_out[next] - mono_out[idx]) * frac)
+                                        .clamp(-1.0, 1.0);
+                                    dst[i * 2] = s;
+                                    dst[i * 2 + 1] = s;
+                                }
                             }
                             render.ReleaseBuffer(write_n as u32, 0)?;
                         }

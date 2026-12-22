@@ -61,6 +61,10 @@ pub enum TrayStatusKind {
 pub struct LatencyPoint {
     pub ms: f32,
     pub is_two_lane: bool,
+    /// 0 = none, 1 = silence reset, 2 = forced 8s reset
+    pub reset_kind: u8,
+    pub ahead_ms: f32,
+    pub in_fallback: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +80,9 @@ pub struct UiStatus {
     pub wet_mix: f32,
     pub dropped_late: u64,
     pub dropped_in: u64,
+    pub kv_age_sec: f32,
+    pub silence_resets: u64,
+    pub forced_resets: u64,
     pub last_error: Option<String>,
     pub latency_history: VecDeque<LatencyPoint>,
 }
@@ -94,6 +101,9 @@ impl Default for UiStatus {
             wet_mix: 0.0,
             dropped_late: 0,
             dropped_in: 0,
+            kv_age_sec: 0.0,
+            silence_resets: 0,
+            forced_resets: 0,
             last_error: None,
             latency_history: VecDeque::with_capacity(MAX_LATENCY_HISTORY),
         }
@@ -297,7 +307,7 @@ pub fn set_enabled(shared: &Arc<Mutex<TrayShared>>, enabled: bool) {
 }
 
 pub fn set_buffer_blocks(shared: &Arc<Mutex<TrayShared>>, buffer_blocks: usize) {
-    let blocks = buffer_blocks.clamp(1, 3);
+    let blocks = buffer_blocks.clamp(2, 4);
     let mut st = shared.lock().unwrap();
     st.cfg.buffer_blocks = blocks;
     let block_samples = st.cfg.block_frames * HOP;

@@ -14,11 +14,12 @@ use ort::ep;
 use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{IoBinding, RunOptions, Session};
-use ort::value::Tensor;
+use ort::value::{Tensor, TensorElementType};
 use rustfft::num_complex::Complex32;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::System::LibraryLoader::AddDllDirectory;
@@ -31,20 +32,93 @@ const D_STATE: usize = 16;
 const D_CONV: usize = 3;
 const ATTENTION_BLOCKS: usize = 4;
 const MAMBA_BLOCKS: usize = 3;
-const WINDOW_FRAMES: usize = 600;
-const CROSSFADE_FRAMES: usize = 200;
-const CAPACITY: usize = WINDOW_FRAMES + CROSSFADE_FRAMES;
+const CAPACITY: usize = 800;            // 8.00s (matches model KV cache)
+const SILENCE_RESET_START: usize = 400; // >= 4.00s: reset early during a quiet pause so forced resets are rare
+const SILENCE_RMS_THRESH: f32 = 0.008;  // ~ -42 dBFS
 const LOOKAHEADS: [usize; 3] = [0, 2, 4];
 
-struct LaneState {
-    attn: [(Tensor<f32>, Tensor<f32>); ATTENTION_BLOCKS],
-    mamba: [(Tensor<f32>, Tensor<f32>); MAMBA_BLOCKS],
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetKind {
+    None,
+    Silence,
+    Forced,
 }
+
+impl ResetKind {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Silence => 1,
+            Self::Forced => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockOutput {
+    pub samples: Vec<f32>,
+    pub out_start_sample: i64,
+    pub is_two_lane: bool,
+    pub infer_ms: f64,
+    pub reset_kind: ResetKind,
+    pub kv_age_sec: f32,
+}
+
+enum KvTensor {
+    F32(Tensor<f32>),
+    F16(Tensor<half::f16>),
+}
+
+impl KvTensor {
+    fn new_cuda(cuda_alloc: &Allocator, shape: [usize; 4], is_f16: bool) -> Result<Self> {
+        if is_f16 {
+            Ok(Self::F16(Tensor::<half::f16>::new(cuda_alloc, shape)?))
+        } else {
+            Ok(Self::F32(Tensor::<f32>::new(cuda_alloc, shape)?))
+        }
+    }
+
+    fn zero_async(&mut self, stream: &HighPriorityCudaStream) -> Result<()> {
+        let elems = BANDS * HEADS * CAPACITY * HEAD_DIM;
+        match self {
+            Self::F32(t) => unsafe {
+                stream.memset_zero_async(t.data_ptr_mut() as *mut c_void, elems * std::mem::size_of::<f32>())?;
+            },
+            Self::F16(t) => unsafe {
+                stream.memset_zero_async(t.data_ptr_mut() as *mut c_void, elems * std::mem::size_of::<half::f16>())?;
+            },
+        }
+        Ok(())
+    }
+
+    fn bind_input(&self, b: &mut IoBinding, name: impl Into<String>) -> Result<()> {
+        match self {
+            Self::F32(t) => b.bind_input(name, t)?,
+            Self::F16(t) => b.bind_input(name, t)?,
+        }
+        Ok(())
+    }
+
+    fn bind_output(&mut self, b: &mut IoBinding, name: impl Into<String>) -> Result<()> {
+        match self {
+            Self::F32(t) => b.bind_output(name, t)?,
+            Self::F16(t) => b.bind_output(name, t)?,
+        }
+        Ok(())
+    }
+}
+
+type AttnState = [(KvTensor, KvTensor); ATTENTION_BLOCKS];
+type MambaState = [(Tensor<f32>, Tensor<f32>); MAMBA_BLOCKS];
 
 struct PingPongLane {
     frames: usize,
     parity: usize,
-    bufs: [LaneState; 2],
+    // Attention KV cache is bound in-place to BOTH past_* and present_* (cuts KV VRAM in half
+    // and avoids full cache copies per layer with bit-exact output under ORT ScatterElements).
+    attn: AttnState,
+    // Mamba states are tiny (~10MB/buf) and remain ping-ponged for safety.
+    mamba: [MambaState; 2],
     bindings: [IoBinding; 2],
     run_opts: [RunOptions; 2],
 }
@@ -54,16 +128,18 @@ impl PingPongLane {
         session: &Session,
         cuda_alloc: &Allocator,
         lane_id: usize,
+        is_kv_f16: bool,
         spec_val: &Tensor<f32>,
         la_val: &Tensor<i64>,
         pl_val: &Tensor<i64>,
         raw_val: &mut Tensor<f32>,
         stream: Option<&HighPriorityCudaStream>,
     ) -> Result<Self> {
-        let mut s0 = alloc_lane_state(cuda_alloc, stream)?;
-        let mut s1 = alloc_lane_state(cuda_alloc, stream)?;
-        let b0 = make_binding(session, spec_val, la_val, pl_val, raw_val, &s0, &mut s1)?;
-        let b1 = make_binding(session, spec_val, la_val, pl_val, raw_val, &s1, &mut s0)?;
+        let mut attn = alloc_attn_state(cuda_alloc, is_kv_f16, stream)?;
+        let mut m0 = alloc_mamba_state(cuda_alloc, stream)?;
+        let mut m1 = alloc_mamba_state(cuda_alloc, stream)?;
+        let b0 = make_binding(session, spec_val, la_val, pl_val, raw_val, &mut attn, &m0, &mut m1)?;
+        let b1 = make_binding(session, spec_val, la_val, pl_val, raw_val, &mut attn, &m1, &mut m0)?;
 
         let mut ro0 = RunOptions::new()?;
         ro0.set("gpu_graph_id", (lane_id * 2).to_string())?;
@@ -73,24 +149,22 @@ impl PingPongLane {
         Ok(Self {
             frames: 0,
             parity: 0,
-            bufs: [s0, s1],
+            attn,
+            mamba: [m0, m1],
             bindings: [b0, b1],
             run_opts: [ro0, ro1],
         })
     }
 
     fn zero_all_states(&mut self, stream: &HighPriorityCudaStream) -> Result<()> {
-        let attn_bytes = BANDS * HEADS * CAPACITY * HEAD_DIM * std::mem::size_of::<f32>();
         let conv_bytes = BANDS * INNER * D_CONV * std::mem::size_of::<f32>();
         let ssm_bytes = BANDS * INNER * D_STATE * std::mem::size_of::<f32>();
-        for b in &mut self.bufs {
-            for (k, v) in &mut b.attn {
-                unsafe {
-                    stream.memset_zero_async(k.data_ptr_mut() as *mut c_void, attn_bytes)?;
-                    stream.memset_zero_async(v.data_ptr_mut() as *mut c_void, attn_bytes)?;
-                }
-            }
-            for (c, s) in &mut b.mamba {
+        for (k, v) in &mut self.attn {
+            k.zero_async(stream)?;
+            v.zero_async(stream)?;
+        }
+        for m in &mut self.mamba {
+            for (c, s) in m {
                 unsafe {
                     stream.memset_zero_async(c.data_ptr_mut() as *mut c_void, conv_bytes)?;
                     stream.memset_zero_async(s.data_ptr_mut() as *mut c_void, ssm_bytes)?;
@@ -107,18 +181,18 @@ impl PingPongLane {
         let conv_bytes = BANDS * INNER * D_CONV * std::mem::size_of::<f32>();
         let ssm_bytes = BANDS * INNER * D_STATE * std::mem::size_of::<f32>();
 
-        let src = &other.bufs[other.parity];
-        let dst = &mut self.bufs[self.parity];
+        let src = &other.mamba[other.parity];
+        let dst = &mut self.mamba[self.parity];
         for j in 0..MAMBA_BLOCKS {
             unsafe {
                 stream.copy_d2d_async(
-                    dst.mamba[j].0.data_ptr_mut() as *mut c_void,
-                    src.mamba[j].0.data_ptr() as *const c_void,
+                    dst[j].0.data_ptr_mut() as *mut c_void,
+                    src[j].0.data_ptr() as *const c_void,
                     conv_bytes,
                 )?;
                 stream.copy_d2d_async(
-                    dst.mamba[j].1.data_ptr_mut() as *mut c_void,
-                    src.mamba[j].1.data_ptr() as *const c_void,
+                    dst[j].1.data_ptr_mut() as *mut c_void,
+                    src[j].1.data_ptr() as *const c_void,
                     ssm_bytes,
                 )?;
             }
@@ -129,28 +203,35 @@ impl PingPongLane {
     }
 }
 
-fn alloc_lane_state(
+fn alloc_attn_state(
     cuda_alloc: &Allocator,
+    is_kv_f16: bool,
     stream: Option<&HighPriorityCudaStream>,
-) -> Result<LaneState> {
+) -> Result<AttnState> {
     let attn_shape = [BANDS, HEADS, CAPACITY, HEAD_DIM];
-    let conv_shape = [BANDS, INNER, D_CONV];
-    let ssm_shape = [BANDS, INNER, D_STATE];
-    let attn_bytes = BANDS * HEADS * CAPACITY * HEAD_DIM * std::mem::size_of::<f32>();
-    let conv_bytes = BANDS * INNER * D_CONV * std::mem::size_of::<f32>();
-    let ssm_bytes = BANDS * INNER * D_STATE * std::mem::size_of::<f32>();
 
-    let mk_attn = || -> Result<(Tensor<f32>, Tensor<f32>)> {
-        let mut k = Tensor::<f32>::new(cuda_alloc, attn_shape)?;
-        let mut v = Tensor::<f32>::new(cuda_alloc, attn_shape)?;
+    let mk_attn = || -> Result<(KvTensor, KvTensor)> {
+        let mut k = KvTensor::new_cuda(cuda_alloc, attn_shape, is_kv_f16)?;
+        let mut v = KvTensor::new_cuda(cuda_alloc, attn_shape, is_kv_f16)?;
         if let Some(st) = stream {
-            unsafe {
-                st.memset_zero_async(k.data_ptr_mut() as *mut c_void, attn_bytes)?;
-                st.memset_zero_async(v.data_ptr_mut() as *mut c_void, attn_bytes)?;
-            }
+            k.zero_async(st)?;
+            v.zero_async(st)?;
         }
         Ok((k, v))
     };
+
+    Ok([mk_attn()?, mk_attn()?, mk_attn()?, mk_attn()?])
+}
+
+fn alloc_mamba_state(
+    cuda_alloc: &Allocator,
+    stream: Option<&HighPriorityCudaStream>,
+) -> Result<MambaState> {
+    let conv_shape = [BANDS, INNER, D_CONV];
+    let ssm_shape = [BANDS, INNER, D_STATE];
+    let conv_bytes = BANDS * INNER * D_CONV * std::mem::size_of::<f32>();
+    let ssm_bytes = BANDS * INNER * D_STATE * std::mem::size_of::<f32>();
+
     let mk_mamba = || -> Result<(Tensor<f32>, Tensor<f32>)> {
         let mut c = Tensor::<f32>::new(cuda_alloc, conv_shape)?;
         let mut s = Tensor::<f32>::new(cuda_alloc, ssm_shape)?;
@@ -163,10 +244,7 @@ fn alloc_lane_state(
         Ok((c, s))
     };
 
-    Ok(LaneState {
-        attn: [mk_attn()?, mk_attn()?, mk_attn()?, mk_attn()?],
-        mamba: [mk_mamba()?, mk_mamba()?, mk_mamba()?],
-    })
+    Ok([mk_mamba()?, mk_mamba()?, mk_mamba()?])
 }
 
 fn make_binding(
@@ -175,29 +253,30 @@ fn make_binding(
     la_val: &Tensor<i64>,
     pl_val: &Tensor<i64>,
     raw_val: &mut Tensor<f32>,
-    src: &LaneState,
-    dst: &mut LaneState,
+    attn: &mut AttnState,
+    src_mamba: &MambaState,
+    dst_mamba: &mut MambaState,
 ) -> Result<IoBinding> {
     let mut b = session.create_binding()?;
     b.bind_input("spec", spec_val)?;
     b.bind_input("lookahead_index", la_val)?;
     b.bind_input("past_len", pl_val)?;
     for i in 0..ATTENTION_BLOCKS {
-        b.bind_input(format!("past_key.{i}"), &src.attn[i].0)?;
-        b.bind_input(format!("past_value.{i}"), &src.attn[i].1)?;
+        attn[i].0.bind_input(&mut b, format!("past_key.{i}"))?;
+        attn[i].1.bind_input(&mut b, format!("past_value.{i}"))?;
     }
     for j in 0..MAMBA_BLOCKS {
-        b.bind_input(format!("conv_state.{j}"), &src.mamba[j].0)?;
-        b.bind_input(format!("ssm_state.{j}"), &src.mamba[j].1)?;
+        b.bind_input(format!("conv_state.{j}"), &src_mamba[j].0)?;
+        b.bind_input(format!("ssm_state.{j}"), &src_mamba[j].1)?;
     }
     b.bind_output("raw", &mut *raw_val)?;
     for i in 0..ATTENTION_BLOCKS {
-        b.bind_output(format!("present_key.{i}"), &mut dst.attn[i].0)?;
-        b.bind_output(format!("present_value.{i}"), &mut dst.attn[i].1)?;
+        attn[i].0.bind_output(&mut b, format!("present_key.{i}"))?;
+        attn[i].1.bind_output(&mut b, format!("present_value.{i}"))?;
     }
     for j in 0..MAMBA_BLOCKS {
-        b.bind_output(format!("conv_state_out.{j}"), &mut dst.mamba[j].0)?;
-        b.bind_output(format!("ssm_state_out.{j}"), &mut dst.mamba[j].1)?;
+        b.bind_output(format!("conv_state_out.{j}"), &mut dst_mamba[j].0)?;
+        b.bind_output(format!("ssm_state_out.{j}"), &mut dst_mamba[j].1)?;
     }
     Ok(b)
 }
@@ -207,18 +286,21 @@ pub struct StreamingIsolatorEngine {
     session: Session,
     spec_cpu: Vec<f32>,
     spec_dev: Tensor<f32>,
+    #[allow(dead_code)]
     la_dev: Tensor<i64>,
     pl_dev: Tensor<i64>,
     raw_dev: Tensor<f32>,
     raw_cpu: Vec<f32>,
-    lanes: [PingPongLane; 2],
+    lanes: Vec<PingPongLane>,
     cuda_stream: HighPriorityCudaStream,
 
     block_frames: usize,
     lookahead: usize,
+    crossfade_frames: usize,
     active_idx: usize,
     second_idx: usize,
     second_active: bool,
+    cf_progress: usize,
 
     // Streaming STFT / ISTFT state
     stft: StftProcessor,
@@ -244,37 +326,49 @@ impl StreamingIsolatorEngine {
         dll_dirs: &[PathBuf],
         block_frames: usize,
         lookahead_frames: usize,
+        crossfade_frames: usize,
         high_priority_stream: bool,
     ) -> Result<Self> {
         let la_idx = LOOKAHEADS
             .iter()
             .position(|&x| x == lookahead_frames)
             .context("lookahead_frames must be 0, 2, or 4")?;
-        if WINDOW_FRAMES % block_frames != 0 || CROSSFADE_FRAMES % block_frames != 0 {
-            bail!("WINDOW_FRAMES/CROSSFADE_FRAMES must be divisible by block_frames");
+        if crossfade_frames > 0 && crossfade_frames % block_frames != 0 {
+            bail!("crossfade_frames must be 0 or divisible by block_frames");
+        }
+        if crossfade_frames >= CAPACITY {
+            bail!("crossfade_frames must be smaller than CAPACITY ({CAPACITY})");
         }
 
-        // Register DLL search paths for onnxruntime.dll + CUDA 13 + cuDNN 9
-        let mut path_env = std::env::var("PATH").unwrap_or_default();
-        for d in dll_dirs {
-            let s = d.to_string_lossy();
-            path_env = format!("{s};{path_env}");
-            let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                let _ = AddDllDirectory(PCWSTR(wide.as_ptr()));
+        // Initialize DLL search paths and ORT environment once per process so hot-reloading
+        // the engine (e.g., switching 1-lane <-> 2-lane) works reliably.
+        static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+        let env = if let Some(existing) = ORT_ENV.get() {
+            existing.clone()
+        } else {
+            let mut path_env = std::env::var("PATH").unwrap_or_default();
+            for d in dll_dirs {
+                let s = d.to_string_lossy();
+                path_env = format!("{s};{path_env}");
+                let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    let _ = AddDllDirectory(PCWSTR(wide.as_ptr()));
+                }
             }
-        }
-        std::env::set_var("PATH", path_env);
+            std::env::set_var("PATH", path_env);
 
-        let ort_dll = dll_dirs
-            .iter()
-            .map(|d| d.join("onnxruntime.dll"))
-            .find(|p| p.is_file())
-            .context("Could not find onnxruntime.dll in dll_dirs")?;
-        let env = ort::init_from(&ort_dll)
-            .context("ort::init_from failed")?
-            .build()
-            .map_err(|e| anyhow::anyhow!("ort env build failed: {e}"))?;
+            let ort_dll = dll_dirs
+                .iter()
+                .map(|d| d.join("onnxruntime.dll"))
+                .find(|p| p.is_file())
+                .context("Could not find onnxruntime.dll in dll_dirs")?;
+            let built = ort::init_from(&ort_dll)
+                .context("ort::init_from failed")?
+                .build()
+                .map_err(|e| anyhow::anyhow!("ort env build failed: {e}"))?;
+            let _ = ORT_ENV.set(built.clone());
+            built
+        };
 
         let cuda_stream = HighPriorityCudaStream::new(dll_dirs)
             .context("Failed to create high-priority CUDA stream")?;
@@ -340,31 +434,49 @@ impl StreamingIsolatorEngine {
         }
         cuda_stream.synchronize()?;
 
-        let mut lane0 = PingPongLane::new(
+        let is_kv_f16 = session
+            .inputs()
+            .iter()
+            .find(|inp| inp.name() == "past_key.0")
+            .and_then(|inp| inp.dtype().tensor_type())
+            == Some(TensorElementType::Float16);
+        println!(
+            "[engine] KV cache dtype: {} (in-place, crossfade={} frames)",
+            if is_kv_f16 { "fp16" } else { "fp32" },
+            crossfade_frames
+        );
+
+        let lane0 = PingPongLane::new(
             &session,
             &cuda_alloc,
             0,
+            is_kv_f16,
             &spec_dev,
             &la_dev,
             &pl_dev,
             &mut raw_dev,
             Some(&cuda_stream),
         )?;
-        let mut lane1 = PingPongLane::new(
-            &session,
-            &cuda_alloc,
-            1,
-            &spec_dev,
-            &la_dev,
-            &pl_dev,
-            &mut raw_dev,
-            Some(&cuda_stream),
-        )?;
+        let mut lanes = vec![lane0];
+        if crossfade_frames > 0 {
+            let lane1 = PingPongLane::new(
+                &session,
+                &cuda_alloc,
+                1,
+                is_kv_f16,
+                &spec_dev,
+                &la_dev,
+                &pl_dev,
+                &mut raw_dev,
+                Some(&cuda_stream),
+            )?;
+            lanes.push(lane1);
+        }
         cuda_stream.synchronize()?;
 
-        // Warmup all 4 CUDA graphs (2 lanes x 2 parities), then zero states cleanly.
+        // Warmup CUDA graphs (1 lane = 2 graphs, 2 lanes = 4 graphs), then zero states cleanly.
         let tw = Instant::now();
-        for lane in [&mut lane0, &mut lane1] {
+        for lane in &mut lanes {
             for _ in 0..2 {
                 let _ = session.run_binding_with_options(
                     &lane.bindings[lane.parity],
@@ -375,7 +487,13 @@ impl StreamingIsolatorEngine {
             }
             lane.zero_all_states(&cuda_stream)?;
         }
-        println!("[engine] Warmup (4 zero-copy CUDA graphs) done in {:.2}s", tw.elapsed().as_secs_f64());
+        let n_graphs = lanes.len() * 2;
+        println!(
+            "[engine] Warmup ({n_graphs} zero-copy CUDA graphs, {} lane{}) done in {:.2}s",
+            lanes.len(),
+            if lanes.len() == 1 { "" } else { "s" },
+            tw.elapsed().as_secs_f64()
+        );
 
         Ok(Self {
             session,
@@ -385,13 +503,15 @@ impl StreamingIsolatorEngine {
             pl_dev,
             raw_dev,
             raw_cpu,
-            lanes: [lane0, lane1],
+            lanes,
             cuda_stream,
             block_frames,
             lookahead: lookahead_frames,
+            crossfade_frames,
             active_idx: 0,
             second_idx: 1,
             second_active: false,
+            cf_progress: 0,
             stft: StftProcessor::new(),
             audio: Vec::new(),
             audio_base: 0,
@@ -486,47 +606,82 @@ impl StreamingIsolatorEngine {
         spectra
     }
 
-    fn run_block(&mut self, spectra: &[[Complex32; BINS]]) -> Result<(Vec<Vec<f32>>, bool, f64)> {
+    fn run_block(
+        &mut self,
+        spectra: &[[Complex32; BINS]],
+        is_quiet: bool,
+    ) -> Result<(Vec<Vec<f32>>, bool, f64, ResetKind)> {
         let t0 = Instant::now();
         let f = self.block_frames;
-        let first = self.frames % WINDOW_FRAMES;
-        let cf_start = WINDOW_FRAMES - CROSSFADE_FRAMES;
-        let is_two = first >= cf_start;
+        let lane_frames = self.lanes[self.active_idx].frames;
+        let cf_frames = self.crossfade_frames;
+        let cf_span = if cf_frames > 0 { cf_frames.div_ceil(f) * f } else { 0 };
 
-        if is_two && !self.second_active {
-            let (a, b) = (self.active_idx, self.second_idx);
-            let stream = &self.cuda_stream;
-            if a < b {
-                let (left, right) = self.lanes.split_at_mut(b);
-                right[0].copy_mamba_from(&left[a], stream)?;
+        if cf_frames == 0 {
+            let must_reset = lane_frames + f > CAPACITY;
+            let smart_reset = is_quiet && lane_frames >= SILENCE_RESET_START;
+            let reset_kind = if must_reset {
+                // Keep Mamba state intact; restart Attention KV write pointer at 0.
+                self.lanes[self.active_idx].frames = 0;
+                ResetKind::Forced
+            } else if smart_reset {
+                self.lanes[self.active_idx].frames = 0;
+                ResetKind::Silence
             } else {
-                let (left, right) = self.lanes.split_at_mut(a);
-                left[b].copy_mamba_from(&right[0], stream)?;
-            }
-            self.second_active = true;
+                ResetKind::None
+            };
+            let raw = self.step_lane(self.active_idx, spectra)?;
+            return Ok((raw, false, t0.elapsed().as_secs_f64() * 1000.0, reset_kind));
         }
 
+        let mut reset_kind = ResetKind::None;
+        if !self.second_active {
+            let must_reset = lane_frames + cf_span + f > CAPACITY;
+            let smart_reset = is_quiet && lane_frames >= SILENCE_RESET_START;
+            if must_reset || smart_reset {
+                reset_kind = if must_reset {
+                    ResetKind::Forced
+                } else {
+                    ResetKind::Silence
+                };
+                let (a, b) = (self.active_idx, self.second_idx);
+                let stream = &self.cuda_stream;
+                if a < b {
+                    let (left, right) = self.lanes.split_at_mut(b);
+                    right[0].copy_mamba_from(&left[a], stream)?;
+                } else {
+                    let (left, right) = self.lanes.split_at_mut(a);
+                    left[b].copy_mamba_from(&right[0], stream)?;
+                }
+                self.second_active = true;
+                self.cf_progress = 0;
+            }
+        }
+
+        let is_two = self.second_active;
         let raw = if !is_two {
             self.step_lane(self.active_idx, spectra)?
         } else {
             let mut raw_a = self.step_lane(self.active_idx, spectra)?;
             let raw_b = self.step_lane(self.second_idx, spectra)?;
+            let start = self.cf_progress;
             for t in 0..f {
-                let w = (((first + t) as i64 - cf_start as i64 + 1) as f32 / CROSSFADE_FRAMES as f32)
-                    .clamp(0.0, 1.0);
+                let w = ((start + t + 1) as f32 / cf_frames as f32).clamp(0.0, 1.0);
                 let inv = 1.0 - w;
                 for i in 0..raw_a[t].len() {
                     raw_a[t][i] = raw_a[t][i] * inv + raw_b[t][i] * w;
                 }
             }
-            if first + f == WINDOW_FRAMES {
+            self.cf_progress += f;
+            if self.cf_progress >= cf_frames {
                 std::mem::swap(&mut self.active_idx, &mut self.second_idx);
                 self.second_active = false;
+                self.cf_progress = 0;
             }
             raw_a
         };
 
-        Ok((raw, is_two, t0.elapsed().as_secs_f64() * 1000.0))
+        Ok((raw, is_two, t0.elapsed().as_secs_f64() * 1000.0, reset_kind))
     }
 
     fn grow_ola(&mut self, needed: usize) {
@@ -595,8 +750,8 @@ impl StreamingIsolatorEngine {
         }
     }
 
-    /// Push exactly `block_frames * HOP` samples -> returns `(wet_samples, out_start_sample, is_two_lane, infer_ms)`.
-    pub fn push_block(&mut self, samples: &[f32]) -> Result<(Vec<f32>, i64, bool, f64)> {
+    /// Push exactly `block_frames * HOP` samples -> returns `BlockOutput` with reset metadata.
+    pub fn push_block(&mut self, samples: &[f32]) -> Result<BlockOutput> {
         let out_start = self.released as i64;
         self.audio.extend_from_slice(samples);
         let total = self.audio_base + self.audio.len();
@@ -608,11 +763,21 @@ impl StreamingIsolatorEngine {
 
         let mut any_two = false;
         let mut total_ms = 0.0;
+        let mut last_reset = ResetKind::None;
+        let rms = if samples.is_empty() {
+            0.0
+        } else {
+            (samples.iter().map(|&s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+        };
+        let is_quiet = rms < SILENCE_RMS_THRESH;
         while self.frames + self.block_frames <= limit {
             let spectra = self.analyze_block(self.frames, self.block_frames);
-            let (raw, is_two, dt_ms) = self.run_block(&spectra)?;
+            let (raw, is_two, dt_ms, rk) = self.run_block(&spectra, is_quiet)?;
             any_two |= is_two;
             total_ms += dt_ms;
+            if rk != ResetKind::None {
+                last_reset = rk;
+            }
             for r in raw {
                 self.raw_buf.push_back(r);
             }
@@ -629,6 +794,14 @@ impl StreamingIsolatorEngine {
         let upto = (self.emitted * HOP).saturating_sub(HALF);
         let out = self.release(upto);
         self.trim();
-        Ok((out, out_start, any_two, total_ms))
+        let kv_age_sec = self.lanes[self.active_idx].frames as f32 * 0.01;
+        Ok(BlockOutput {
+            samples: out,
+            out_start_sample: out_start,
+            is_two_lane: any_two,
+            infer_ms: total_ms,
+            reset_kind: last_reset,
+            kv_age_sec,
+        })
     }
 }

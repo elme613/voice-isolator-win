@@ -160,15 +160,11 @@ pub struct DryFallbackBridge {
 
 impl DryFallbackBridge {
     pub fn new(block_samples: usize, delay_samples: usize, fade_samples: usize) -> Self {
-        // Reserve room for up to 3 blocks + STFT lookahead so runtime latency switching needs no realloc.
-        let max_delay = delay_samples.max(N_FFT + HOP * 4 + block_samples * 3);
+        // Reserve room for up to 4 blocks + STFT lookahead so runtime latency switching needs no realloc.
+        let max_delay = delay_samples.max(N_FFT + HOP * 4 + block_samples * 4);
         let ring_len = max_delay + block_samples * 16;
         let fade_samples = fade_samples.max(1);
-        let resume_thresh = if delay_samples < N_FFT + HOP * 2 + block_samples * 2 {
-            (block_samples / 2).max(HOP)
-        } else {
-            block_samples
-        };
+        let resume_thresh = (block_samples / 2).max(HOP);
         Self {
             block_samples,
             ring_len,
@@ -206,7 +202,7 @@ impl DryFallbackBridge {
     pub fn set_delay_samples(&mut self, new_delay_samples: usize, buffer_blocks: usize) {
         let max_allowed = self.ring_len.saturating_sub(self.block_samples * 4);
         let target = new_delay_samples.min(max_allowed);
-        self.resume_thresh = if buffer_blocks <= 1 {
+        self.resume_thresh = if buffer_blocks <= 2 {
             (self.block_samples / 2).max(HOP)
         } else {
             self.block_samples
@@ -404,6 +400,13 @@ impl DryFallbackBridge {
         }
         ring_write_f32(&mut st.wet_ring, out_start, samples);
         ring_fill_bool(&mut st.wet_valid, out_start, samples.len(), true);
+    }
+
+    /// Lightweight snapshot of current buffer headroom (samples) and fallback flag.
+    pub fn peek_ahead(&self) -> (usize, bool) {
+        let st = self.shared.lock().unwrap();
+        let ahead = ring_contiguous_true(&st.wet_valid, st.read_pos, self.block_samples * 8);
+        (ahead, st.in_fallback)
     }
 
     pub fn take_stats(&mut self) -> BridgeStats {

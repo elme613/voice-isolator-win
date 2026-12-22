@@ -25,8 +25,9 @@ foreach ($d in $DllDirs) {
     }
 }
 
-# 3. Bit-exact FP32-weight folded model
-Copy-Item -Force (Join-Path $Root "model\unrolled\model_f8_fp32w.onnx") $ModelDir
+# 3. Native FP16-KV model (low VRAM & fast inference)
+Get-ChildItem -Path $ModelDir -Filter "*.onnx" -ErrorAction SilentlyContinue | Remove-Item -Force
+Copy-Item -Force (Join-Path $Root "model\unrolled\model_f8_kv16_native.onnx") $ModelDir
 
 $TotalBytes = (Get-ChildItem -Recurse $Dist | Measure-Object -Property Length -Sum).Sum
 $TotalMB = [math]::Round($TotalBytes / 1MB, 1)

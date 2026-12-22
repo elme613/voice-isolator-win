@@ -18,7 +18,7 @@ use audio_wasapi::{list_devices, MonitorSink, MonitorStream, WasapiDuplexStream}
 use config::{AppConfig, AudioParams};
 use eframe::egui;
 use fallback_bridge::{DryFallbackBridge, HOP, N_FFT, SR};
-use ort_engine::StreamingIsolatorEngine;
+use ort_engine::{ResetKind, StreamingIsolatorEngine};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -85,7 +85,7 @@ fn main() -> Result<()> {
     }
 
     let block_samples = cfg.block_frames * HOP;
-    let buf_blocks = cfg.buffer_blocks.clamp(1, 3);
+    let buf_blocks = cfg.buffer_blocks.clamp(2, 4);
     let delay_samples = N_FFT + HOP * cfg.lookahead_frames + block_samples * buf_blocks;
     let budget_ms = cfg.block_frames as f64 * 10.0;
     let params = Arc::new(AudioParams::from_config(&cfg));
@@ -177,6 +177,7 @@ fn main() -> Result<()> {
                         &dll_dirs,
                         cfg_w.block_frames,
                         cfg_w.lookahead_frames,
+                        cfg_w.crossfade_frames,
                         cfg_w.high_priority_cuda_stream,
                     ) {
                         Ok(e) => e,
@@ -200,6 +201,8 @@ fn main() -> Result<()> {
                         };
                         st.status.summary = "準備完了".to_string();
                         st.status.tooltip = "Voice Isolator: Ready".to_string();
+                        st.status.avg_1l_ms = None;
+                        st.status.avg_2l_ms = None;
                     }
 
                     let mut stream_offset = 0i64;
@@ -227,16 +230,36 @@ fn main() -> Result<()> {
                         expected_in_pos = Some(block.start_sample + block.samples.len() as i64);
 
                         match engine.push_block(&block.samples) {
-                            Ok((wet, out_start_local, is_two, dt_ms)) => {
+                            Ok(bo) => {
                                 last_err = false;
-                                if let Ok(br) = br_w.lock() {
-                                    br.push_wet(out_start_local + stream_offset, &wet);
+                                let (ahead_samples, in_fb) = if let Ok(br) = br_w.lock() {
+                                    br.push_wet(bo.out_start_sample + stream_offset, &bo.samples);
+                                    br.peek_ahead()
+                                } else {
+                                    (0, false)
+                                };
+                                let ahead_ms = ahead_samples as f32 / SR as f32 * 1000.0;
+                                if bo.reset_kind != ResetKind::None && cli_mode {
+                                    let kind_str = match bo.reset_kind {
+                                        ResetKind::Silence => "silence",
+                                        ResetKind::Forced => "FORCED",
+                                        ResetKind::None => "none",
+                                    };
+                                    println!("[reset] {kind_str}");
                                 }
-                                if dt_ms > 0.0 {
-                                    if is_two {
-                                        t2.push(dt_ms);
+                                if let Ok(mut st) = sh_w.lock() {
+                                    st.status.kv_age_sec = bo.kv_age_sec;
+                                    match bo.reset_kind {
+                                        ResetKind::Silence => st.status.silence_resets += 1,
+                                        ResetKind::Forced => st.status.forced_resets += 1,
+                                        ResetKind::None => {}
+                                    }
+                                }
+                                if bo.infer_ms > 0.0 {
+                                    if bo.is_two_lane {
+                                        t2.push(bo.infer_ms);
                                     } else {
-                                        t1.push(dt_ms);
+                                        t1.push(bo.infer_ms);
                                     }
                                     if let Ok(mut st) = sh_w.lock() {
                                         let hist = &mut st.status.latency_history;
@@ -244,8 +267,11 @@ fn main() -> Result<()> {
                                             hist.pop_front();
                                         }
                                         hist.push_back(LatencyPoint {
-                                            ms: dt_ms as f32,
-                                            is_two_lane: is_two,
+                                            ms: bo.infer_ms as f32,
+                                            is_two_lane: bo.is_two_lane,
+                                            reset_kind: bo.reset_kind.as_u8(),
+                                            ahead_ms,
+                                            in_fallback: in_fb,
                                         });
                                     }
                                 }
@@ -367,8 +393,9 @@ fn main() -> Result<()> {
             viewport: egui::ViewportBuilder::default()
                 .with_title("Voice Isolator")
                 .with_icon(Arc::new(icon))
-                .with_inner_size([480.0, 820.0])
-                .with_resizable(false)
+                .with_inner_size([860.0, 610.0])
+                .with_min_inner_size([720.0, 480.0])
+                .with_resizable(true)
                 .with_maximize_button(false)
                 .with_visible(!start_minimized),
             ..Default::default()
@@ -410,7 +437,11 @@ fn resolve_model_path(configured: &str) -> PathBuf {
     // Prefer bundled standalone model next to the executable (dist/VoiceIsolator/model/)
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for rel in ["model/model_f8_fp32w.onnx", "model/model_f8.onnx"] {
+            for rel in [
+                "model/model_f8_kv16_native.onnx",
+                "model/model_f8_fp32w.onnx",
+                "model/model_f8.onnx",
+            ] {
                 let candidate = dir.join(rel);
                 if candidate.is_file() {
                     return candidate;
@@ -420,8 +451,12 @@ fn resolve_model_path(configured: &str) -> PathBuf {
     }
     let p = PathBuf::from(configured);
     if p.is_file() {
-        // Automatically prefer bit-exact FP32-weight folded model if present alongside model_f8.onnx
+        // Automatically prefer native fp16-KV or FP32-weight folded model if present alongside model_f8.onnx
         if p.file_name().and_then(|n| n.to_str()) == Some("model_f8.onnx") {
+            let kv16 = p.with_file_name("model_f8_kv16_native.onnx");
+            if kv16.is_file() {
+                return kv16;
+            }
             let fp32w = p.with_file_name("model_f8_fp32w.onnx");
             if fp32w.is_file() {
                 return fp32w;
@@ -430,6 +465,8 @@ fn resolve_model_path(configured: &str) -> PathBuf {
         return p;
     }
     for rel in [
+        "model/unrolled/model_f8_kv16_native.onnx",
+        "../model/unrolled/model_f8_kv16_native.onnx",
         "model/unrolled/model_f8_fp32w.onnx",
         "../model/unrolled/model_f8_fp32w.onnx",
         "model/unrolled/model_f8.onnx",
@@ -445,6 +482,7 @@ fn resolve_model_path(configured: &str) -> PathBuf {
         for _ in 0..5 {
             if let Some(dir) = cur {
                 for rel in [
+                    "model/unrolled/model_f8_kv16_native.onnx",
                     "model/unrolled/model_f8_fp32w.onnx",
                     "model/unrolled/model_f8.onnx",
                 ] {

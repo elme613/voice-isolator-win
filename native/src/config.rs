@@ -42,6 +42,9 @@ pub struct AppConfig {
     pub monitor_device_name: Option<String>,
     #[serde(default = "default_monitor_volume")]
     pub monitor_volume: f32,
+    /// Crossfade overlap frames at KV reset: 0 = 1-lane (low VRAM), 40 = 2-lane 0.4s, 80 = 2-lane 0.8s.
+    #[serde(default)]
+    pub crossfade_frames: usize,
 }
 
 impl Default for AppConfig {
@@ -61,6 +64,7 @@ impl Default for AppConfig {
             monitor_enabled: false,
             monitor_device_name: None,
             monitor_volume: default_monitor_volume(),
+            crossfade_frames: 0,
         }
     }
 }
