@@ -382,6 +382,7 @@ impl StreamingIsolatorEngine {
 
         let mut cuda_ep = ep::CUDA::default()
             .with_tf32(false)
+            .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
             .with_cuda_graph(true);
         if high_priority_stream {
             cuda_ep = unsafe { cuda_ep.with_compute_stream(cuda_stream.raw_ptr() as *mut ()) };
@@ -482,18 +483,28 @@ impl StreamingIsolatorEngine {
         on_progress("CUDA Graph 準備中（初回は時間がかかります）...");
         // Warmup CUDA graphs (1 lane = 2 graphs, 2 lanes = 4 graphs), then zero states cleanly.
         let tw = Instant::now();
-        for lane in &mut lanes {
-            for _ in 0..2 {
+        let n_graphs = lanes.len() * 2;
+        let mut g_idx = 0usize;
+        for (l_idx, lane) in lanes.iter_mut().enumerate() {
+            for p_idx in 0..2 {
+                g_idx += 1;
+                on_progress(&format!(
+                    "CUDA Graph 準備中 ({g_idx}/{n_graphs} / lane{l_idx} p{p_idx})..."
+                ));
+                let tg = Instant::now();
                 let _ = session.run_binding_with_options(
                     &lane.bindings[lane.parity],
                     &lane.run_opts[lane.parity],
                 )?;
                 cuda_stream.synchronize()?;
+                on_progress(&format!(
+                    "CUDA Graph {g_idx}/{n_graphs} 完了 ({:.2}s)",
+                    tg.elapsed().as_secs_f64()
+                ));
                 lane.parity ^= 1;
             }
             lane.zero_all_states(&cuda_stream)?;
         }
-        let n_graphs = lanes.len() * 2;
         println!(
             "[engine] Warmup ({n_graphs} zero-copy CUDA graphs, {} lane{}) done in {:.2}s",
             lanes.len(),
