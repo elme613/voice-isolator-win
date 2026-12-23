@@ -104,4 +104,3 @@ cargo build --release --manifest-path native/Cargo.toml
 - `installer/VoiceIsolator.iss` — Inno Setup 6 インストーラー定義
 - `pack_dist.ps1` — スタンドアロン配布フォルダ作成スクリプト（exe + DLL + モデル）
 - `unroll_scan.py` — `Scan` アンロール / 大規模 `Concat` 分割 / `Range` 定数化スクリプト
-- `realtime_demo.py` / `bench*.py` — Python プロトタイプ & ベンチマークスクリプト
