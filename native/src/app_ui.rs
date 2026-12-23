@@ -288,7 +288,7 @@ impl eframe::App for VoiceIsolatorApp {
                             if ui
                                 .checkbox(
                                     &mut self.autostart,
-                                    RichText::new("Windows 起動時に自動起動（トレイ格納）")
+                                    RichText::new("Windows 起動時に自動起動")
                                         .size(11.5)
                                         .color(TEXT_SECONDARY),
                                 )
@@ -304,7 +304,7 @@ impl eframe::App for VoiceIsolatorApp {
                             if ui
                                 .checkbox(
                                     &mut self.auto_update,
-                                    RichText::new("自動更新（1時間毎）")
+                                    RichText::new("自動更新")
                                         .size(11.5)
                                         .color(TEXT_SECONDARY),
                                 )
