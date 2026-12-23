@@ -6,6 +6,7 @@
 mod app_ui;
 mod audio_wasapi;
 mod config;
+mod crash_report;
 mod cuda_stream;
 mod fallback_bridge;
 mod ort_engine;
@@ -30,6 +31,29 @@ use tray_ui::{run_tray_loop, LatencyPoint, TrayShared, TrayStatusKind, UiStatus,
 fn main() -> Result<()> {
     updater::cleanup_old_exe();
     let args: Vec<String> = std::env::args().collect();
+    let cli_mode = args.iter().any(|a| a == "--cli") || args.iter().any(|a| a == "--list-devices");
+    crash_report::install_panic_hook(!cli_mode);
+
+    if let Err(e) = run(&args) {
+        let msg = format!("{e:#}");
+        crash_report::log_error("FATAL", &msg);
+        let report_path =
+            crash_report::write_crash_report("FATAL", "main", "main.rs", &msg);
+        if !cli_mode {
+            if let Some(p) = &report_path {
+                crash_report::show_error_dialog(&format!(
+                    "Voice Isolator の起動・実行中に致命的なエラーが発生しました。\n\nクラッシュレポートを保存しました:\n{}\n\n{}",
+                    p.display(),
+                    msg
+                ));
+            }
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "--list-devices") {
         attach_parent_console_if_needed();
         println!("=== WASAPI Capture Devices ===");
@@ -114,7 +138,9 @@ fn main() -> Result<()> {
     ) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("[app] Initial audio stream error: {e:#}");
+            let msg = format!("{e:#}");
+            eprintln!("[app] Initial audio stream error: {msg}");
+            crash_report::log_error("AUDIO_INIT", &msg);
             None
         }
     };
@@ -274,6 +300,7 @@ fn main() -> Result<()> {
                                 let err_msg = format!("モデル読込失敗: {e:#}");
                                 eprintln!("[app] Failed to load ONNX engine: {e:#}");
                                 append_startup_log(&format!("ERROR: {err_msg}"));
+                                crash_report::log_error("MODEL_LOAD", &format!("{e:#}"));
                                 let mut st = sh_w.lock().unwrap();
                                 st.status.kind = TrayStatusKind::Error;
                                 st.status.summary = "モデル読込エラー".to_string();
@@ -523,7 +550,10 @@ fn main() -> Result<()> {
         stop.store(true, Ordering::SeqCst);
         let _ = tray_handle.join();
         if let Err(e) = gui_res {
-            eprintln!("[gui] error: {e}");
+            let msg = format!("{e}");
+            eprintln!("[gui] error: {msg}");
+            crash_report::log_error("GUI", &msg);
+            let _ = crash_report::write_crash_report("GUI_ERROR", "main", "main.rs", &msg);
         }
     }
 

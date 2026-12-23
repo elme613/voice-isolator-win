@@ -61,6 +61,10 @@ pub struct VoiceIsolatorApp {
     out_peak_hold: f32,
     last_meter_tick: Instant,
     gain_db: f32,
+    comp_enabled: bool,
+    comp_threshold_db: f32,
+    comp_ratio: f32,
+    comp_gr_smooth: f32,
     gate_enabled: bool,
     gate_threshold_db: f32,
     autostart: bool,
@@ -75,11 +79,14 @@ impl VoiceIsolatorApp {
         install_japanese_font(&cc.egui_ctx);
         apply_win11_dark_theme(&cc.egui_ctx);
 
-        let (gain_db, gate_enabled, gate_threshold_db) = {
+        let (gain_db, comp_enabled, comp_threshold_db, comp_ratio, gate_enabled, gate_threshold_db) = {
             let mut st = shared.lock().unwrap();
             st.egui_ctx = Some(cc.egui_ctx.clone());
             (
                 st.cfg.input_gain_db,
+                st.cfg.comp_enabled,
+                st.cfg.comp_threshold_db,
+                st.cfg.comp_ratio,
                 st.cfg.gate_enabled,
                 st.cfg.gate_threshold_db,
             )
@@ -99,6 +106,10 @@ impl VoiceIsolatorApp {
             out_peak_hold: DB_MIN,
             last_meter_tick: Instant::now(),
             gain_db,
+            comp_enabled,
+            comp_threshold_db,
+            comp_ratio,
+            comp_gr_smooth: 0.0,
             gate_enabled,
             gate_threshold_db,
             autostart,
@@ -118,9 +129,10 @@ impl VoiceIsolatorApp {
         let dt = self.last_meter_tick.elapsed().as_secs_f32().clamp(0.001, 0.25);
         self.last_meter_tick = Instant::now();
 
-        let (in_peak, out_peak) = {
+        let (in_peak, out_peak, comp_gr_db) = {
             let st = self.shared.lock().unwrap();
-            st.params.take_peaks()
+            let (i, o) = st.params.take_peaks();
+            (i, o, st.params.take_comp_gr_db())
         };
 
         let in_db = amp_to_db(in_peak);
@@ -150,12 +162,22 @@ impl VoiceIsolatorApp {
         } else {
             (self.out_peak_hold - hold_decay).max(self.out_db_smooth)
         };
+
+        let gr_decay = 24.0 * dt;
+        self.comp_gr_smooth = if comp_gr_db > self.comp_gr_smooth {
+            comp_gr_db
+        } else {
+            (self.comp_gr_smooth - gr_decay).max(0.0)
+        };
     }
 
     fn flush_config_if_dirty(&mut self) {
         if self.config_dirty && self.last_config_save.elapsed() >= Duration::from_millis(400) {
             let mut st = self.shared.lock().unwrap();
             st.cfg.input_gain_db = self.gain_db;
+            st.cfg.comp_enabled = self.comp_enabled;
+            st.cfg.comp_threshold_db = self.comp_threshold_db;
+            st.cfg.comp_ratio = self.comp_ratio;
             st.cfg.gate_enabled = self.gate_enabled;
             st.cfg.gate_threshold_db = self.gate_threshold_db;
             let _ = st.cfg.save();
@@ -708,14 +730,80 @@ impl eframe::App for VoiceIsolatorApp {
 
                                     ui.add_space(8.0);
 
-                                    // Card 3: Input Gain & Simple Noise Gate
-                                    card(ui, "入力調整", |ui| {
+                                    // Card 3: Compressor (with Input Gain folded inside) & Simple Noise Gate
+                                    card(ui, "コンプレッサー", |ui| {
+                                        // Compressor toggle + live GR indicator
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(ui.available_width(), ROW_H),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if ui
+                                                    .checkbox(
+                                                        &mut self.comp_enabled,
+                                                        RichText::new("コンプレッサー有効")
+                                                            .size(12.5)
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.shared
+                                                        .lock()
+                                                        .unwrap()
+                                                        .params
+                                                        .set_comp_enabled(self.comp_enabled);
+                                                    self.config_dirty = true;
+                                                }
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        let gr_txt = if self.comp_enabled {
+                                                            format!("GR -{:.1} dB", self.comp_gr_smooth)
+                                                        } else {
+                                                            "GR --".to_string()
+                                                        };
+                                                        let gr_col = if self.comp_enabled && self.comp_gr_smooth > 0.3 {
+                                                            COL_WARN
+                                                        } else {
+                                                            TEXT_MUTED
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(gr_txt)
+                                                                .size(11.5)
+                                                                .monospace()
+                                                                .color(gr_col),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+
+                                        // Thin GR reduction bar
+                                        let (gr_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), 5.0),
+                                            Sense::hover(),
+                                        );
+                                        let gp = ui.painter();
+                                        gp.rect_filled(gr_rect, CornerRadius::same(2), BG_INSET);
+                                        if self.comp_enabled && self.comp_gr_smooth > 0.05 {
+                                            let frac = (self.comp_gr_smooth / 24.0).clamp(0.0, 1.0);
+                                            let fw = gr_rect.width() * frac;
+                                            let bar = Rect::from_min_size(
+                                                Pos2::new(gr_rect.right() - fw, gr_rect.top()),
+                                                Vec2::new(fw, gr_rect.height()),
+                                            );
+                                            gp.rect_filled(bar, CornerRadius::same(2), COL_WARN);
+                                        }
+
+                                        ui.add_space(6.0);
+
+                                        // Input Gain (folded inside Compressor section)
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(ui.available_width(), ROW_H),
                                             Layout::left_to_right(Align::Center),
                                             |ui| {
                                                 ui.label(
-                                                    RichText::new("入力ゲイン")
+                                                    RichText::new("ゲイン")
                                                         .size(12.5)
                                                         .color(TEXT_PRIMARY),
                                                 );
@@ -773,7 +861,105 @@ impl eframe::App for VoiceIsolatorApp {
                                             self.config_dirty = true;
                                         }
 
-                                        ui.add_space(10.0);
+                                        ui.add_space(6.0);
+                                        ui.add_enabled_ui(self.comp_enabled, |ui| {
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(ui.available_width(), ROW_H),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new("しきい値")
+                                                            .size(12.0)
+                                                            .color(TEXT_SECONDARY),
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{:.0} dB",
+                                                                    self.comp_threshold_db
+                                                                ))
+                                                                .size(12.0)
+                                                                .monospace()
+                                                                .color(TEXT_SECONDARY),
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                            let full_w = ui.available_width();
+                                            ui.spacing_mut().slider_width = full_w - 6.0;
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut self.comp_threshold_db,
+                                                        -40.0..=-3.0,
+                                                    )
+                                                    .show_value(false)
+                                                    .step_by(1.0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.shared
+                                                    .lock()
+                                                    .unwrap()
+                                                    .params
+                                                    .set_comp_threshold_db(self.comp_threshold_db);
+                                                self.config_dirty = true;
+                                            }
+
+                                            ui.add_space(4.0);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(ui.available_width(), ROW_H),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new("圧縮比")
+                                                            .size(12.0)
+                                                            .color(TEXT_SECONDARY),
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{:.1} : 1",
+                                                                    self.comp_ratio
+                                                                ))
+                                                                .size(12.0)
+                                                                .monospace()
+                                                                .color(TEXT_SECONDARY),
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                            let full_w = ui.available_width();
+                                            ui.spacing_mut().slider_width = full_w - 6.0;
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut self.comp_ratio,
+                                                        1.5..=10.0,
+                                                    )
+                                                    .show_value(false)
+                                                    .step_by(0.5),
+                                                )
+                                                .changed()
+                                            {
+                                                self.shared
+                                                    .lock()
+                                                    .unwrap()
+                                                    .params
+                                                    .set_comp_ratio(self.comp_ratio);
+                                                self.config_dirty = true;
+                                            }
+                                        });
+
+                                        ui.add_space(8.0);
+                                        draw_hairline(ui);
+                                        ui.add_space(6.0);
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(ui.available_width(), ROW_H),
                                             Layout::left_to_right(Align::Center),

@@ -23,6 +23,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_comp_threshold_db() -> f32 {
+    -18.0
+}
+
+fn default_comp_ratio() -> f32 {
+    4.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub input_device_name: Option<String>,
@@ -34,6 +42,12 @@ pub struct AppConfig {
     pub high_priority_cuda_stream: bool,
     #[serde(default)]
     pub input_gain_db: f32,
+    #[serde(default)]
+    pub comp_enabled: bool,
+    #[serde(default = "default_comp_threshold_db")]
+    pub comp_threshold_db: f32,
+    #[serde(default = "default_comp_ratio")]
+    pub comp_ratio: f32,
     #[serde(default)]
     pub gate_enabled: bool,
     #[serde(default = "default_gate_threshold_db")]
@@ -65,6 +79,9 @@ impl Default for AppConfig {
             enabled: true,
             high_priority_cuda_stream: true,
             input_gain_db: 0.0,
+            comp_enabled: false,
+            comp_threshold_db: default_comp_threshold_db(),
+            comp_ratio: default_comp_ratio(),
             gate_enabled: false,
             gate_threshold_db: default_gate_threshold_db(),
             buffer_blocks: default_buffer_blocks(),
@@ -80,6 +97,10 @@ impl Default for AppConfig {
 /// Lock-free parameters & live peak meters shared between the audio thread and UI.
 pub struct AudioParams {
     input_gain_db_bits: AtomicU32,
+    comp_enabled: AtomicBool,
+    comp_threshold_db_bits: AtomicU32,
+    comp_ratio_bits: AtomicU32,
+    live_comp_gr_db_bits: AtomicU32,
     gate_enabled: AtomicBool,
     gate_threshold_db_bits: AtomicU32,
     live_in_peak_bits: AtomicU32,
@@ -92,6 +113,12 @@ impl AudioParams {
     pub fn from_config(cfg: &AppConfig) -> Self {
         Self {
             input_gain_db_bits: AtomicU32::new(cfg.input_gain_db.clamp(-18.0, 18.0).to_bits()),
+            comp_enabled: AtomicBool::new(cfg.comp_enabled),
+            comp_threshold_db_bits: AtomicU32::new(
+                cfg.comp_threshold_db.clamp(-40.0, -3.0).to_bits(),
+            ),
+            comp_ratio_bits: AtomicU32::new(cfg.comp_ratio.clamp(1.5, 10.0).to_bits()),
+            live_comp_gr_db_bits: AtomicU32::new(0.0_f32.to_bits()),
             gate_enabled: AtomicBool::new(cfg.gate_enabled),
             gate_threshold_db_bits: AtomicU32::new(
                 cfg.gate_threshold_db.clamp(-60.0, -12.0).to_bits(),
@@ -101,6 +128,51 @@ impl AudioParams {
             gate_open: AtomicBool::new(true),
             monitor_volume_bits: AtomicU32::new(cfg.monitor_volume.clamp(0.0, 1.5).to_bits()),
         }
+    }
+
+    #[inline]
+    pub fn comp_enabled(&self) -> bool {
+        self.comp_enabled.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_comp_enabled(&self, enabled: bool) {
+        self.comp_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn comp_threshold_db(&self) -> f32 {
+        f32::from_bits(self.comp_threshold_db_bits.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn set_comp_threshold_db(&self, db: f32) {
+        self.comp_threshold_db_bits
+            .store(db.clamp(-40.0, -3.0).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn comp_ratio(&self) -> f32 {
+        f32::from_bits(self.comp_ratio_bits.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn set_comp_ratio(&self, ratio: f32) {
+        self.comp_ratio_bits
+            .store(ratio.clamp(1.5, 10.0).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn update_comp_gr_db(&self, gr_db: f32) {
+        atomic_max_f32(&self.live_comp_gr_db_bits, gr_db);
+    }
+
+    #[inline]
+    pub fn take_comp_gr_db(&self) -> f32 {
+        f32::from_bits(
+            self.live_comp_gr_db_bits
+                .swap(0.0_f32.to_bits(), Ordering::Relaxed),
+        )
     }
 
     #[inline]

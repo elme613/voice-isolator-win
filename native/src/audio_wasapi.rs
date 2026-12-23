@@ -410,6 +410,10 @@ fn run_duplex_loop(
             const GATE_HOLD_SAMPLES: usize = SR / 8; // 125ms hold
             const GATE_ATTACK: f32 = 0.015; // fast open (~1.5ms)
             const GATE_RELEASE: f32 = 0.00025; // smooth close (~80ms)
+            let mut comp_env = 0.0_f32;
+            const COMP_ATTACK: f32 = 0.0069; // ~3ms attack at 48kHz
+            const COMP_RELEASE: f32 = 0.00017; // ~120ms release at 48kHz
+            const COMP_KNEE_DB: f32 = 4.0;
 
             while !stop.load(Ordering::Relaxed) {
                 let mut packet_len = capture.GetNextPacketSize()?;
@@ -441,19 +445,24 @@ fn run_duplex_loop(
                         }
                         capture.ReleaseBuffer(frames_avail)?;
 
-                        // Apply input gain & optional simple noise gate (lock-free)
+                        // Apply input gain, optional noise gate, and optional soft-knee compressor (lock-free)
                         let gain_db = params.input_gain_db();
                         let gain_lin = 10.0_f32.powf(gain_db / 20.0);
                         let gate_on = params.gate_enabled();
                         let thresh_lin = 10.0_f32.powf(params.gate_threshold_db() / 20.0);
+                        let comp_on = params.comp_enabled();
+                        let comp_thresh_db = params.comp_threshold_db();
+                        let comp_ratio = params.comp_ratio();
+                        let comp_slope = 1.0 - 1.0 / comp_ratio.max(1.0);
                         let mut in_peak = 0.0_f32;
+                        let mut max_gr_db = 0.0_f32;
                         for s in &mut mono_in[..n] {
-                            let gained = (*s * gain_lin).clamp(-1.0, 1.0);
+                            let gained = (*s * gain_lin).clamp(-2.0, 2.0);
                             let a = gained.abs();
                             if a > in_peak {
                                 in_peak = a;
                             }
-                            if gate_on {
+                            let mut v = if gate_on {
                                 if a >= thresh_lin {
                                     gate_hold = GATE_HOLD_SAMPLES;
                                 } else if gate_hold > 0 {
@@ -462,15 +471,45 @@ fn run_duplex_loop(
                                 let target = if gate_hold > 0 { 1.0 } else { 0.0 };
                                 let coeff = if target > gate_env { GATE_ATTACK } else { GATE_RELEASE };
                                 gate_env += (target - gate_env) * coeff;
-                                *s = gained * gate_env;
+                                gained * gate_env
                             } else {
                                 gate_env = 1.0;
                                 gate_hold = 0;
-                                *s = gained;
+                                gained
+                            };
+                            if comp_on {
+                                let av = v.abs();
+                                let coeff = if av > comp_env { COMP_ATTACK } else { COMP_RELEASE };
+                                comp_env += (av - comp_env) * coeff;
+                                let env_db = if comp_env > 1e-6 {
+                                    20.0 * comp_env.log10()
+                                } else {
+                                    -120.0
+                                };
+                                let half_knee = COMP_KNEE_DB * 0.5;
+                                let over = env_db - comp_thresh_db;
+                                let gr_db = if over <= -half_knee {
+                                    0.0
+                                } else if over < half_knee {
+                                    let x = over + half_knee;
+                                    (x * x / (2.0 * COMP_KNEE_DB)) * comp_slope
+                                } else {
+                                    over * comp_slope
+                                };
+                                if gr_db > max_gr_db {
+                                    max_gr_db = gr_db;
+                                }
+                                if gr_db > 0.0 {
+                                    v *= 10.0_f32.powf(-gr_db / 20.0);
+                                }
+                            } else {
+                                comp_env = 0.0;
                             }
+                            *s = v.clamp(-1.0, 1.0);
                         }
-                        params.update_in_peak(in_peak);
+                        params.update_in_peak(in_peak.min(1.0));
                         params.set_gate_open(!gate_on || gate_env > 0.15);
+                        params.update_comp_gr_db(max_gr_db);
 
                         // Run non-blocking timestamped bridge (dry/wet crossfade)
                         if let Ok(mut br) = bridge.lock() {
