@@ -18,7 +18,8 @@ Python や Rust のインストールは不要です（管理者権限も不要�
 - 起動・障害時のログ保存先
   - 起動ログ：`%APPDATA%\voice-isolator-win\startup.log`
   - クラッシュレポート／実行時エラーログ：`%APPDATA%\voice-isolator-win\crashes\`（`crash-*.log` / `errors.log`）
-- Discord 等へ処理後のマイク音声を渡す場合は [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) などの仮想マイクドライバを別途インストールしてください
+- Discord 等へ処理後のマイク音声を渡す場合は [VB-CABLE（VB-Audio Virtual Cable）](https://www.vb-cable.com) が必要です（インストーラーに標準版を未改変で同梱しており、未導入時のみ選択式で導入できます）。
+  - **VB-CABLE is a donationware, all participations are welcome!**（[www.vb-cable.com](https://www.vb-cable.com) / 詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）
 
 ## 主な特徴
 - **48kHz フルバンド高音質**: [`moonbox-dev/voice-isolator-realtime-ONNX`](https://huggingface.co/moonbox-dev/voice-isolator-realtime-ONNX)（Apache 2.0, `fp16/model.onnx`）をベースに、`Scan` アンロール・46 入力 `Concat` 分割・`Range` 定数化（`unroll_scan.py`）で CUDA Graph に完全対応。

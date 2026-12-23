@@ -1,8 +1,9 @@
 ; Inno Setup 6 installer script for Voice Isolator (Windows)
-; Bundles voice-isolator-win.exe + ONNX Runtime/CUDA/cuDNN runtime + ONNX model.
+; Bundles voice-isolator-win.exe + ONNX Runtime/CUDA/cuDNN runtime + ONNX model + standard VB-CABLE ("AS IS").
+; VB-CABLE is a donationware by VB-Audio Software (www.vb-cable.com); all participations are welcome.
 
 #define MyAppName "Voice Isolator"
-#define MyAppVersion "0.1.8"
+#define MyAppVersion "0.1.9"
 #define MyAppExeName "voice-isolator-win.exe"
 #define MyAppURL "https://github.com/elme613/voice-isolator-win"
 #define DistDir "..\dist\VoiceIsolator"
@@ -35,7 +36,8 @@ ArchitecturesAllowed=x64compatible
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [Tasks]
-Name: "autostart"; Description: "Windows 起動時に自動起動する（タスクトレイに格納）"; GroupDescription: "追加のオプション:"
+Name: "vbcable"; Description: "VB-CABLE（仮想マイクドライバ / donationware: www.vb-cable.com）をインストール（未導入時）"; GroupDescription: "追加のオプション:"; Check: not IsVbCableInstalled
+Name: "autostart"; Description: "Windows 起動時に自動起動する"; GroupDescription: "追加のオプション:"
 
 [Files]
 Source: "{#DistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -48,4 +50,16 @@ Name: "{group}\{#MyAppName} をアンインストール"; Filename: "{uninstalle
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "VoiceIsolatorWin"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
+Filename: "{app}\drivers\vbcable\VBCABLE_Setup_x64.exe"; Parameters: "-i -h"; Verb: "runas"; StatusMsg: "VB-CABLE 仮想マイクドライバをインストールしています (www.vb-cable.com)..."; Flags: shellexec waituntilterminated skipifsilent; Tasks: vbcable; Check: not IsVbCableInstalled
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} を起動する"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function IsVbCableInstalled(): Boolean;
+var
+  DriversDir: String;
+begin
+  DriversDir := ExpandConstant('{sys}\drivers');
+  Result := FileExists(DriversDir + '\vbaudio_cable64_win10.sys') or
+            FileExists(DriversDir + '\vbaudio_cable64_win7.sys') or
+            FileExists(DriversDir + '\vbaudio_cable64_vista.sys');
+end;

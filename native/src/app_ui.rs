@@ -725,6 +725,22 @@ impl eframe::App for VoiceIsolatorApp {
                                                 },
                                             );
                                         });
+
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.label(
+                                                RichText::new("仮想マイク: VB-CABLE (donationware)")
+                                                    .size(10.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.hyperlink_to(
+                                                RichText::new("www.vb-cable.com")
+                                                    .size(10.5)
+                                                    .color(ACCENT),
+                                                "https://www.vb-cable.com",
+                                            );
+                                        });
                                     });
 
                                     ui.add_space(8.0);
