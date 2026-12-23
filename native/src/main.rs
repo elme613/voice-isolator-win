@@ -185,30 +185,79 @@ fn run(args: &[String]) -> Result<()> {
         update_state: updater::UpdateState::Checking,
     }));
 
-    // Check GitHub Releases in the background for a newer exe-only update
+    // Check GitHub Releases on startup and then once every hour in the background.
+    // When `auto_update` is enabled, download & swap the exe automatically and relaunch.
     {
         let sh_upd = Arc::clone(&shared);
+        let stop_upd = Arc::clone(&stop);
         let _ = thread::Builder::new()
             .name("update-check".to_string())
             .spawn(move || {
-                let next_state = match updater::check_for_update() {
-                    Ok(Some(info)) => {
-                        append_startup_log(&format!("update available: v{}", info.version));
-                        updater::UpdateState::Available(info)
+                const CHECK_INTERVAL_SECS: u64 = 3600; // 1 hour
+                while !stop_upd.load(Ordering::Relaxed) {
+                    if let Ok(mut st) = sh_upd.lock() {
+                        st.update_state = updater::UpdateState::Checking;
+                        if let Some(ctx) = &st.egui_ctx {
+                            ctx.request_repaint();
+                        }
                     }
-                    Ok(None) => {
-                        append_startup_log("update check: up to date");
-                        updater::UpdateState::UpToDate
+
+                    let next_state = match updater::check_for_update() {
+                        Ok(Some(info)) => {
+                            let auto_on = sh_upd.lock().map(|st| st.cfg.auto_update).unwrap_or(true);
+                            if auto_on {
+                                append_startup_log(&format!(
+                                    "auto-update: downloading v{}",
+                                    info.version
+                                ));
+                                if let Ok(mut st) = sh_upd.lock() {
+                                    st.update_state =
+                                        updater::UpdateState::Downloading(info.version.clone());
+                                    if let Some(ctx) = &st.egui_ctx {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                match updater::download_and_install(&info) {
+                                    Ok(()) => {
+                                        append_startup_log(&format!(
+                                            "auto-update: installed v{}, relaunching",
+                                            info.version
+                                        ));
+                                        tray_ui::request_exit(&sh_upd);
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("{e:#}");
+                                        append_startup_log(&format!(
+                                            "auto-update failed: {msg}"
+                                        ));
+                                        crash_report::log_error("AUTO_UPDATE", &msg);
+                                        updater::UpdateState::Failed(msg)
+                                    }
+                                }
+                            } else {
+                                updater::UpdateState::Available(info)
+                            }
+                        }
+                        Ok(None) => updater::UpdateState::UpToDate,
+                        Err(e) => {
+                            append_startup_log(&format!("update check failed: {e:#}"));
+                            updater::UpdateState::CheckFailed
+                        }
+                    };
+                    if let Ok(mut st) = sh_upd.lock() {
+                        st.update_state = next_state;
+                        if let Some(ctx) = &st.egui_ctx {
+                            ctx.request_repaint();
+                        }
                     }
-                    Err(e) => {
-                        append_startup_log(&format!("update check failed: {e:#}"));
-                        updater::UpdateState::CheckFailed
-                    }
-                };
-                if let Ok(mut st) = sh_upd.lock() {
-                    st.update_state = next_state;
-                    if let Some(ctx) = &st.egui_ctx {
-                        ctx.request_repaint();
+
+                    // Sleep in 1s chunks so exiting the app never waits for the 1h timer.
+                    for _ in 0..CHECK_INTERVAL_SECS {
+                        if stop_upd.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_secs(1));
                     }
                 }
             });

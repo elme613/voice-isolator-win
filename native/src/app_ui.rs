@@ -68,6 +68,7 @@ pub struct VoiceIsolatorApp {
     gate_enabled: bool,
     gate_threshold_db: f32,
     autostart: bool,
+    auto_update: bool,
     config_dirty: bool,
     last_config_save: Instant,
     dwm_dark_applied: bool,
@@ -79,7 +80,15 @@ impl VoiceIsolatorApp {
         install_japanese_font(&cc.egui_ctx);
         apply_win11_dark_theme(&cc.egui_ctx);
 
-        let (gain_db, comp_enabled, comp_threshold_db, comp_ratio, gate_enabled, gate_threshold_db) = {
+        let (
+            gain_db,
+            comp_enabled,
+            comp_threshold_db,
+            comp_ratio,
+            gate_enabled,
+            gate_threshold_db,
+            auto_update,
+        ) = {
             let mut st = shared.lock().unwrap();
             st.egui_ctx = Some(cc.egui_ctx.clone());
             (
@@ -89,6 +98,7 @@ impl VoiceIsolatorApp {
                 st.cfg.comp_ratio,
                 st.cfg.gate_enabled,
                 st.cfg.gate_threshold_db,
+                st.cfg.auto_update,
             )
         };
 
@@ -113,6 +123,7 @@ impl VoiceIsolatorApp {
             gate_enabled,
             gate_threshold_db,
             autostart,
+            auto_update,
             config_dirty: false,
             last_config_save: Instant::now(),
             dwm_dark_applied: false,
@@ -273,6 +284,7 @@ impl eframe::App for VoiceIsolatorApp {
                         ui.label(RichText::new(upd_text).size(11.5).color(upd_color));
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
                             if ui
                                 .checkbox(
                                     &mut self.autostart,
@@ -288,6 +300,19 @@ impl eframe::App for VoiceIsolatorApp {
                                     st.status.last_error =
                                         Some(format!("自動起動設定エラー: {e}"));
                                 }
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.auto_update,
+                                    RichText::new("自動更新（1時間毎）")
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .changed()
+                            {
+                                let mut st = self.shared.lock().unwrap();
+                                st.cfg.auto_update = self.auto_update;
+                                let _ = st.cfg.save();
                             }
                         });
                     },

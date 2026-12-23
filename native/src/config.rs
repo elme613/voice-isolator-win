@@ -66,6 +66,9 @@ pub struct AppConfig {
     /// Enable CUDA Graph capture (auto-disabled if a previous launch hangs during warmup).
     #[serde(default = "default_true")]
     pub cuda_graph: bool,
+    /// Automatically check GitHub Releases every hour and install updates when available.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
 }
 
 impl Default for AppConfig {
@@ -90,6 +93,7 @@ impl Default for AppConfig {
             monitor_volume: default_monitor_volume(),
             crossfade_frames: 0,
             cuda_graph: true,
+            auto_update: true,
         }
     }
 }
