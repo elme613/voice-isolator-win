@@ -1,6 +1,6 @@
 [package]
 name = "voice-isolator-win"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "Realtime 48kHz Windows voice isolator with timestamped dry fallback"
 
@@ -29,6 +29,9 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

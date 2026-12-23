@@ -2,7 +2,7 @@
 ; Bundles voice-isolator-win.exe + ONNX Runtime/CUDA/cuDNN runtime + ONNX model.
 
 #define MyAppName "Voice Isolator"
-#define MyAppVersion "0.1.5"
+#define MyAppVersion "0.1.6"
 #define MyAppExeName "voice-isolator-win.exe"
 #define MyAppURL "https://github.com/elme613/voice-isolator-win"
 #define DistDir "..\dist\VoiceIsolator"
@@ -27,6 +27,7 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 UninstallDisplayIcon={app}\{#MyAppExeName}
+SetupIconFile=..\native\assets\icon.ico
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
 
