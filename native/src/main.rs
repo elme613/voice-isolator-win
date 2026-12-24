@@ -302,23 +302,33 @@ fn run(args: &[String]) -> Result<()> {
                             }
                         };
 
-                        // If a previous launch died/hung during CUDA Graph warmup, automatically
-                        // fall back to standard CUDA EP (no CUDA Graph / no custom priority stream).
+                        // 2-step auto-fallback if a previous launch hung during CUDA Graph warmup:
+                        //   1st hang: disable only high_priority_cuda_stream (keeps CUDA Graph speed!)
+                        //   2nd hang: disable cuda_graph as well
                         let mut use_cuda_graph = cfg_w.cuda_graph;
                         let mut use_hp_stream = cfg_w.high_priority_cuda_stream;
                         let sentinel = cuda_graph_sentinel_path();
                         if use_cuda_graph && sentinel.is_file() {
-                            append_startup_log(
-                                "AUTO-FALLBACK: previous launch did not finish CUDA Graph warmup; disabling cuda_graph & high_priority_cuda_stream",
-                            );
-                            use_cuda_graph = false;
-                            use_hp_stream = false;
-                            let _ = std::fs::remove_file(&sentinel);
-                            if let Ok(mut st) = sh_w.lock() {
-                                st.cfg.cuda_graph = false;
-                                st.cfg.high_priority_cuda_stream = false;
-                                let _ = st.cfg.save();
+                            if use_hp_stream {
+                                append_startup_log(
+                                    "AUTO-FALLBACK (step 1/2): previous launch hung during CUDA Graph warmup; disabling high_priority_cuda_stream (keeping cuda_graph=true)",
+                                );
+                                use_hp_stream = false;
+                                if let Ok(mut st) = sh_w.lock() {
+                                    st.cfg.high_priority_cuda_stream = false;
+                                    let _ = st.cfg.save();
+                                }
+                            } else {
+                                append_startup_log(
+                                    "AUTO-FALLBACK (step 2/2): previous launch hung even without high_priority_cuda_stream; disabling cuda_graph",
+                                );
+                                use_cuda_graph = false;
+                                if let Ok(mut st) = sh_w.lock() {
+                                    st.cfg.cuda_graph = false;
+                                    let _ = st.cfg.save();
+                                }
                             }
+                            let _ = std::fs::remove_file(&sentinel);
                         }
                         if use_cuda_graph {
                             if let Some(parent) = sentinel.parent() {
@@ -379,6 +389,7 @@ fn run(args: &[String]) -> Result<()> {
                         let mut expected_in_pos: Option<i64> = None;
                         let mut t1 = Vec::<f64>::new();
                         let mut t2 = Vec::<f64>::new();
+                        let mut logged_blocks = 0usize;
                         let mut last_ui_update = Instant::now();
                         let mut last_print = Instant::now();
                         let mut last_err: bool;
@@ -426,6 +437,14 @@ fn run(args: &[String]) -> Result<()> {
                                     }
                                 }
                                 if bo.infer_ms > 0.0 {
+                                    if logged_blocks < 3 {
+                                        logged_blocks += 1;
+                                        append_startup_log(&format!(
+                                            "first-block #{logged_blocks}: {:.1}ms ({})",
+                                            bo.infer_ms,
+                                            if bo.is_two_lane { "2L" } else { "1L" }
+                                        ));
+                                    }
                                     if bo.is_two_lane {
                                         t2.push(bo.infer_ms);
                                     } else {
@@ -640,12 +659,50 @@ fn cuda_graph_sentinel_path() -> PathBuf {
     base.join("voice-isolator-win").join("cuda_graph_pending")
 }
 
+static STARTUP_T0: Mutex<Option<Instant>> = Mutex::new(None);
+
 fn reset_startup_log() {
+    if let Ok(mut t0) = STARTUP_T0.lock() {
+        *t0 = Some(Instant::now());
+    }
     let path = startup_log_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&path, "[startup] begin\n");
+    let gpu_info = probe_gpu_info();
+    let header = format!(
+        "[startup] begin (v{}, os={}/{})\ngpu={gpu_info}\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let _ = std::fs::write(&path, header);
+}
+
+fn probe_gpu_info() -> String {
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,driver_version,memory.total,memory.used,memory.free,utilization.gpu",
+        "--format=csv,noheader",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let s = String::from_utf8_lossy(&out.stdout).trim().replace('\n', " | ");
+            if s.is_empty() {
+                "<nvidia-smi empty>".to_string()
+            } else {
+                s
+            }
+        }
+        Ok(out) => format!("<nvidia-smi exit {}>", out.status),
+        Err(e) => format!("<nvidia-smi unavailable: {e}>"),
+    }
 }
 
 fn append_startup_log(line: &str) {
@@ -654,12 +711,18 @@ fn append_startup_log(line: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let elapsed = STARTUP_T0
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|t| format!("[+{:.2}s] ", t.elapsed().as_secs_f64()))
+        .unwrap_or_default();
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
     {
-        let _ = writeln!(f, "{line}");
+        let _ = writeln!(f, "{elapsed}{line}");
     }
 }
 

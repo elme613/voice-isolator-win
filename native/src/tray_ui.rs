@@ -44,6 +44,7 @@ const TRAY_UID: u32 = 1;
 const ID_OPEN_WINDOW: usize = 1000;
 const ID_TOGGLE_ENABLE: usize = 1001;
 const ID_EXIT: usize = 1002;
+const ID_OPEN_LOGS: usize = 1003;
 const ID_INPUT_BASE: usize = 2000;
 const ID_OUTPUT_BASE: usize = 3000;
 
@@ -451,6 +452,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_POPUP, out_menu.0 as usize, w!("出力デバイス"));
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, ID_OPEN_LOGS, w!("診断ログフォルダを開く"));
     let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("完全終了"));
 
     let mut pt = POINT::default();
@@ -494,6 +496,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let next = !shared.lock().unwrap().cfg.enabled;
                     set_enabled(&shared, next);
                     update_tray_icon(hwnd, false);
+                } else if cmd == ID_OPEN_LOGS {
+                    let base = std::env::var_os("APPDATA")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    let dir = base.join("voice-isolator-win");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
                 } else if cmd == ID_EXIT {
                     request_exit(&shared);
                     let _ = DestroyWindow(hwnd);
