@@ -74,16 +74,24 @@ fn run(args: &[String]) -> Result<()> {
         attach_parent_console_if_needed();
     }
 
-    // Single-instance guard (prevents double-opening mic / RTX 3090 VRAM contention)
+    // Single-instance guard (prevents double-opening mic / RTX 3090 VRAM contention).
+    // If an existing instance is hung (e.g. after NVIDIA driver reset), offer to restart it.
     let _instance_guard = match acquire_single_instance_mutex() {
         Some(g) => g,
         None => {
             if cli_mode {
                 eprintln!("[app] Voice Isolator is already running.");
-            } else {
-                focus_existing_window();
+                return Ok(());
             }
-            return Ok(());
+            if handle_existing_instance() {
+                return Ok(());
+            }
+            // Retry acquiring mutex after terminating the unresponsive process
+            thread::sleep(Duration::from_millis(800));
+            match acquire_single_instance_mutex() {
+                Some(g) => g,
+                None => return Ok(()),
+            }
         }
     };
 
@@ -390,6 +398,8 @@ fn run(args: &[String]) -> Result<()> {
                         let mut t1 = Vec::<f64>::new();
                         let mut t2 = Vec::<f64>::new();
                         let mut logged_blocks = 0usize;
+                        let mut consecutive_errors = 0u32;
+                        let mut gpu_recoveries = 0u32;
                         let mut last_ui_update = Instant::now();
                         let mut last_print = Instant::now();
                         let mut last_err: bool;
@@ -413,6 +423,8 @@ fn run(args: &[String]) -> Result<()> {
                         match engine.push_block(&block.samples) {
                             Ok(bo) => {
                                 last_err = false;
+                                consecutive_errors = 0;
+                                gpu_recoveries = 0;
                                 let (ahead_samples, in_fb) = if let Ok(br) = br_w.lock() {
                                     br.push_wet(bo.out_start_sample + stream_offset, &bo.samples);
                                     br.peek_ahead()
@@ -467,11 +479,79 @@ fn run(args: &[String]) -> Result<()> {
                             }
                             Err(e) => {
                                 last_err = true;
+                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                let err_str = format!("{e:#}");
                                 eprintln!(
-                                    "[worker] inference error (staying on dry fallback): {e:#}"
+                                    "[worker] inference error #{consecutive_errors} (staying on dry fallback): {err_str}"
                                 );
+                                if consecutive_errors == 1 || consecutive_errors % 10 == 0 {
+                                    crash_report::log_error("INFER", &err_str);
+                                }
                                 if let Ok(mut st) = sh_w.lock() {
-                                    st.status.last_error = Some(format!("推論エラー: {e:#}"));
+                                    st.status.last_error = Some(format!("推論エラー: {err_str}"));
+                                }
+
+                                // Auto-recover engine after GPU disconnect / driver reset while keeping dry mic alive.
+                                let gpu_lost = is_gpu_lost_error(&err_str);
+                                if (gpu_lost || consecutive_errors >= 5) && gpu_recoveries < 3 {
+                                    let wait_secs = [3u64, 5, 10][gpu_recoveries as usize];
+                                    gpu_recoveries += 1;
+                                    append_startup_log(&format!(
+                                        "GPU_RECOVERY #{gpu_recoveries}: waiting {wait_secs}s before re-initializing engine (gpu_lost={gpu_lost}, err={err_str})"
+                                    ));
+                                    crash_report::log_error(
+                                        "GPU_RECOVERY",
+                                        &format!("attempt #{gpu_recoveries}: {err_str}"),
+                                    );
+                                    if let Ok(mut st) = sh_w.lock() {
+                                        st.status.kind = TrayStatusKind::Loading;
+                                        st.status.summary =
+                                            format!("GPU再接続中 ({gpu_recoveries}/3)...");
+                                        st.status.tooltip =
+                                            format!("Voice Isolator: GPU再接続中 ({gpu_recoveries}/3)...");
+                                    }
+                                    for _ in 0..(wait_secs * 10) {
+                                        if stop_w.load(Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        thread::sleep(Duration::from_millis(100));
+                                    }
+                                    let mut on_rec_prog = |msg: &str| {
+                                        append_startup_log(&format!("recovery stage: {msg}"));
+                                    };
+                                    match StreamingIsolatorEngine::new(
+                                        &model_path,
+                                        &dll_dirs,
+                                        cfg_w.block_frames,
+                                        cfg_w.lookahead_frames,
+                                        cfg_w.crossfade_frames,
+                                        use_hp_stream,
+                                        use_cuda_graph,
+                                        &mut on_rec_prog,
+                                    ) {
+                                        Ok(new_engine) => {
+                                            engine = new_engine;
+                                            consecutive_errors = 0;
+                                            expected_in_pos = None;
+                                            append_startup_log("GPU_RECOVERY succeeded");
+                                            if let Ok(mut st) = sh_w.lock() {
+                                                st.status.kind = if st.cfg.enabled {
+                                                    TrayStatusKind::Wet
+                                                } else {
+                                                    TrayStatusKind::Bypass
+                                                };
+                                                st.status.last_error = None;
+                                                st.status.summary = "GPU復旧完了".to_string();
+                                            }
+                                        }
+                                        Err(re) => {
+                                            let rmsg = format!("{re:#}");
+                                            append_startup_log(&format!(
+                                                "GPU_RECOVERY failed: {rmsg}"
+                                            ));
+                                            crash_report::log_error("GPU_RECOVERY_FAIL", &rmsg);
+                                        }
+                                    }
                                 }
                                 thread::sleep(Duration::from_millis(20));
                             }
@@ -865,20 +945,80 @@ fn acquire_single_instance_mutex() -> Option<isize> {
     }
 }
 
+fn is_gpu_lost_error(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
+    lower.contains("cuda")
+        || lower.contains("device")
+        || lower.contains("reset")
+        || lower.contains("disconnect")
+        || lower.contains("launch failure")
+        || lower.contains("illegal")
+        || lower.contains("cudnn")
+}
+
 #[cfg(windows)]
-fn focus_existing_window() {
+fn handle_existing_instance() -> bool {
     use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        FindWindowW, MessageBoxW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+        IDYES, MB_ICONWARNING, MB_YESNO, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, WM_NULL,
     };
     unsafe {
-        if let Ok(hwnd) = FindWindowW(None, w!("Voice Isolator")) {
-            if !hwnd.0.is_null() {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
+        let main_hwnd = FindWindowW(None, w!("Voice Isolator")).ok();
+        let tray_hwnd = FindWindowW(None, w!("VoiceIsolatorWinTrayMsg")).ok();
+
+        let probe_hwnd = main_hwnd
+            .filter(|h| !h.0.is_null())
+            .or_else(|| tray_hwnd.filter(|h| !h.0.is_null()));
+
+        if let Some(h) = probe_hwnd {
+            let mut result: usize = 0;
+            let alive = SendMessageTimeoutW(
+                h,
+                WM_NULL,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                1000,
+                Some(&mut result),
+            )
+            .0 != 0;
+            if alive {
+                if let Some(mh) = main_hwnd.filter(|x| !x.0.is_null()) {
+                    let _ = ShowWindow(mh, SW_SHOW);
+                    let _ = ShowWindow(mh, SW_RESTORE);
+                    let _ = SetForegroundWindow(mh);
+                    return true;
+                }
             }
         }
+
+        // Existing process holds the mutex but has no responsive window (likely GPU driver reset).
+        let choice = MessageBoxW(
+            None,
+            w!("Voice Isolator の既存プロセスが応答していません。\n（GPU ドライバーリセットや更新の影響の可能性があります）\n\n既存プロセスを終了して再起動しますか？"),
+            w!("Voice Isolator"),
+            MB_YESNO | MB_ICONWARNING,
+        );
+        if choice == IDYES {
+            let self_pid = std::process::id();
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &format!(
+                    "Get-Process voice-isolator-win -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne {self_pid} }} | Stop-Process -Force"
+                ),
+            ]);
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let _ = cmd.status();
+            return false; // Tell caller to re-acquire mutex and start fresh
+        }
+        true
     }
 }
 
@@ -888,7 +1028,9 @@ fn acquire_single_instance_mutex() -> Option<isize> {
 }
 
 #[cfg(not(windows))]
-fn focus_existing_window() {}
+fn handle_existing_instance() -> bool {
+    true
+}
 
 #[cfg(windows)]
 fn attach_parent_console_if_needed() {

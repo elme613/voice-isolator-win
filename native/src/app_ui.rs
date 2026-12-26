@@ -73,6 +73,7 @@ pub struct VoiceIsolatorApp {
     last_config_save: Instant,
     dwm_dark_applied: bool,
     last_auto_fit_h: Option<f32>,
+    hidden_in_tray: bool,
 }
 
 impl VoiceIsolatorApp {
@@ -106,6 +107,7 @@ impl VoiceIsolatorApp {
         let outputs = list_devices(false).unwrap_or_default();
         let autostart = is_autostart_enabled();
 
+        let start_minimized = std::env::args().any(|a| a == "--minimized");
         Self {
             shared,
             inputs,
@@ -128,6 +130,7 @@ impl VoiceIsolatorApp {
             last_config_save: Instant::now(),
             dwm_dark_applied: false,
             last_auto_fit_h: None,
+            hidden_in_tray: start_minimized,
         }
     }
 
@@ -209,6 +212,7 @@ impl eframe::App for VoiceIsolatorApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             let exiting = self.shared.lock().unwrap().exit_req.load(Ordering::Acquire);
             if !exiting {
+                self.hidden_in_tray = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
@@ -222,6 +226,7 @@ impl eframe::App for VoiceIsolatorApp {
             .show_window_req
             .swap(false, Ordering::AcqRel);
         if show_req {
+            self.hidden_in_tray = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1237,8 +1242,12 @@ impl eframe::App for VoiceIsolatorApp {
             )));
         }
 
-        // Throttle repaints during GPU warmup so OpenGL doesn't contend with CUDA compilation.
-        let repaint_ms = if status.kind == TrayStatusKind::Loading {
+        // Throttle repaints heavily while hidden in tray to minimize background OpenGL usage
+        // (reduces exposure to NVIDIA OpenGL Driver Error 10 during GPU resets/updates),
+        // and throttle during GPU warmup so OpenGL doesn't contend with CUDA compilation.
+        let repaint_ms = if self.hidden_in_tray {
+            1000
+        } else if status.kind == TrayStatusKind::Loading {
             200
         } else {
             33
