@@ -3,7 +3,7 @@
 ; VB-CABLE is a donationware by VB-Audio Software (www.vb-cable.com); all participations are welcome.
 
 #define MyAppName "Voice Isolator"
-#define MyAppVersion "0.1.11"
+#define MyAppVersion "0.1.12"
 #define MyAppExeName "voice-isolator-win.exe"
 #define MyAppURL "https://github.com/elme613/voice-isolator-win"
 #define DistDir "..\dist\VoiceIsolator"

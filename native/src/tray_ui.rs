@@ -1,7 +1,7 @@
 //! Lightweight Win32 system tray UI (Shell_NotifyIconW) for Voice Isolator.
 //!
 //! Features:
-//! - Colored circular status icon (Green=Wet, Yellow=Fallback, Gray=Bypass, Blue=Loading, Red=Error)
+//! - Custom waveform app icon with status dot (Green=Wet, Yellow=Fallback, Gray=Bypass, Blue=Loading, Red=Error)
 //! - Live tooltip showing 1L/2L latency and fallback %
 //! - Left-click / double-click restores the main egui window
 //! - Right-click menu: Status, Open Window, ON/Bypass toggle, Input/Output device switchers, Exit
@@ -133,8 +133,12 @@ static LAST_INPUTS: Mutex<Vec<AudioDeviceInfo>> = Mutex::new(Vec::new());
 static LAST_OUTPUTS: Mutex<Vec<AudioDeviceInfo>> = Mutex::new(Vec::new());
 static CURRENT_HICON: Mutex<Option<isize>> = Mutex::new(None);
 
-fn create_circle_icon(r: u8, g: u8, b: u8) -> Result<HICON> {
-    const SIZE: i32 = 16;
+const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon.rgba");
+const APP_ICON_SRC_SIZE: usize = 64;
+
+fn create_tray_icon(r: u8, g: u8, b: u8) -> Result<HICON> {
+    const SIZE: i32 = 32;
+    const SCALE: usize = APP_ICON_SRC_SIZE / SIZE as usize; // 2x box filter
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -150,27 +154,72 @@ fn create_circle_icon(r: u8, g: u8, b: u8) -> Result<HICON> {
         };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let color_bmp: HBITMAP = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
-        if !bits.is_null() {
+        if !bits.is_null() && APP_ICON_RGBA.len() == APP_ICON_SRC_SIZE * APP_ICON_SRC_SIZE * 4 {
             let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (SIZE * SIZE) as usize);
-            let center = (SIZE as f32 - 1.0) * 0.5;
-            for y in 0..SIZE {
-                for x in 0..SIZE {
-                    let dx = x as f32 - center;
-                    let dy = y as f32 - center;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    let idx = (y * SIZE + x) as usize;
-                    if dist <= 6.2 {
-                        // BGRA
-                        pixels[idx] = 0xFF00_0000
-                            | ((r as u32) << 16)
-                            | ((g as u32) << 8)
-                            | (b as u32);
-                    } else if dist <= 7.2 {
-                        // Dark border
-                        pixels[idx] = 0xFF1F_2937;
-                    } else {
-                        pixels[idx] = 0x0000_0000;
+            let dot_cx = 25.0_f32;
+            let dot_cy = 25.0_f32;
+            let dot_r = 4.6_f32;
+            let ring_r = 6.2_f32;
+
+            for y in 0..SIZE as usize {
+                for x in 0..SIZE as usize {
+                    // 2x2 premultiplied-alpha box downsample from 64x64 RGBA
+                    let mut sum_a = 0.0_f32;
+                    let mut sum_r = 0.0_f32;
+                    let mut sum_g = 0.0_f32;
+                    let mut sum_b = 0.0_f32;
+                    for sy in 0..SCALE {
+                        for sx in 0..SCALE {
+                            let off = ((y * SCALE + sy) * APP_ICON_SRC_SIZE + (x * SCALE + sx)) * 4;
+                            let a = APP_ICON_RGBA[off + 3] as f32 / 255.0;
+                            sum_r += APP_ICON_RGBA[off] as f32 * a;
+                            sum_g += APP_ICON_RGBA[off + 1] as f32 * a;
+                            sum_b += APP_ICON_RGBA[off + 2] as f32 * a;
+                            sum_a += a;
+                        }
                     }
+                    let count = (SCALE * SCALE) as f32;
+                    let mut out_a = (sum_a / count).clamp(0.0, 1.0);
+                    let (mut out_r, mut out_g, mut out_b) = if sum_a > 1e-4 {
+                        (sum_r / sum_a, sum_g / sum_a, sum_b / sum_a)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+
+                    // Status indicator badge (bottom-right) with dark outline ring
+                    let dx = x as f32 + 0.5 - dot_cx;
+                    let dy = y as f32 + 0.5 - dot_cy;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist <= ring_r {
+                        let (sr, sg, sb, sa) = if dist <= dot_r {
+                            let edge = (dot_r - dist + 0.5).clamp(0.0, 1.0);
+                            // Inside badge: blend status color over dark ring
+                            (
+                                r as f32 * edge + 0x0F as f32 * (1.0 - edge),
+                                g as f32 * edge + 0x17 as f32 * (1.0 - edge),
+                                b as f32 * edge + 0x2A as f32 * (1.0 - edge),
+                                1.0_f32,
+                            )
+                        } else {
+                            let edge = (ring_r - dist + 0.5).clamp(0.0, 1.0);
+                            (0x0F as f32, 0x17 as f32, 0x2A as f32, edge)
+                        };
+                        let inv = 1.0 - sa;
+                        let na = sa + out_a * inv;
+                        if na > 1e-4 {
+                            out_r = (sr * sa + out_r * out_a * inv) / na;
+                            out_g = (sg * sa + out_g * out_a * inv) / na;
+                            out_b = (sb * sa + out_b * out_a * inv) / na;
+                        }
+                        out_a = na;
+                    }
+
+                    let a_u = (out_a * 255.0).round().clamp(0.0, 255.0) as u32;
+                    let r_u = out_r.round().clamp(0.0, 255.0) as u32;
+                    let g_u = out_g.round().clamp(0.0, 255.0) as u32;
+                    let b_u = out_b.round().clamp(0.0, 255.0) as u32;
+                    // BGRA
+                    pixels[y * SIZE as usize + x] = (a_u << 24) | (r_u << 16) | (g_u << 8) | b_u;
                 }
             }
         }
@@ -224,7 +273,7 @@ unsafe fn update_tray_icon(hwnd: HWND, is_add: bool) {
 
     let hicon = if need_new_icon {
         let (r, g, b) = color_for_kind(kind);
-        if let Ok(new_icon) = create_circle_icon(r, g, b) {
+        if let Ok(new_icon) = create_tray_icon(r, g, b) {
             let mut cur = CURRENT_HICON.lock().unwrap();
             if let Some(old_raw) = cur.replace(new_icon.0 as isize) {
                 let _ = DestroyIcon(HICON(old_raw as *mut _));

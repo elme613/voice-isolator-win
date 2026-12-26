@@ -1,6 +1,6 @@
 [package]
 name = "voice-isolator-win"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2021"
 description = "Realtime 48kHz Windows voice isolator with timestamped dry fallback"
 

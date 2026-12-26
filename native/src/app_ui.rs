@@ -74,6 +74,7 @@ pub struct VoiceIsolatorApp {
     dwm_dark_applied: bool,
     last_auto_fit_h: Option<f32>,
     hidden_in_tray: bool,
+    was_minimized: bool,
 }
 
 impl VoiceIsolatorApp {
@@ -131,6 +132,7 @@ impl VoiceIsolatorApp {
             dwm_dark_applied: false,
             last_auto_fit_h: None,
             hidden_in_tray: start_minimized,
+            was_minimized: false,
         }
     }
 
@@ -208,17 +210,8 @@ impl eframe::App for VoiceIsolatorApp {
             self.dwm_dark_applied = true;
         }
 
-        // Handle close-to-tray vs explicit exit
-        if ctx.input(|i| i.viewport().close_requested()) {
-            let exiting = self.shared.lock().unwrap().exit_req.load(Ordering::Acquire);
-            if !exiting {
-                self.hidden_in_tray = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            }
-        }
-
-        // Handle tray icon left-click restore request
+        // Handle tray icon left-click restore request first so it always wins
+        let is_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         let show_req = self
             .shared
             .lock()
@@ -230,7 +223,22 @@ impl eframe::App for VoiceIsolatorApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else {
+            // Handle close-to-tray and minimize-to-tray vs explicit exit
+            let close_req = ctx.input(|i| i.viewport().close_requested());
+            if close_req {
+                let exiting = self.shared.lock().unwrap().exit_req.load(Ordering::Acquire);
+                if !exiting {
+                    self.hidden_in_tray = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+            } else if is_minimized && !self.was_minimized && !self.hidden_in_tray {
+                self.hidden_in_tray = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
         }
+        self.was_minimized = is_minimized;
 
         self.update_meters();
         self.flush_config_if_dirty();
