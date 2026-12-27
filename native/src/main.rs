@@ -310,31 +310,22 @@ fn run(args: &[String]) -> Result<()> {
                             }
                         };
 
-                        // 2-step auto-fallback if a previous launch hung during CUDA Graph warmup:
-                        //   1st hang: disable only high_priority_cuda_stream (keeps CUDA Graph speed!)
-                        //   2nd hang: disable cuda_graph as well
-                        let mut use_cuda_graph = cfg_w.cuda_graph;
+                        // Respect config.json strictly: never persist false overwrites to config.json.
+                        // If a previous launch crashed/hung mid-warmup, temporarily try without
+                        // high_priority_cuda_stream for this launch only (keeping cuda_graph=true).
+                        let use_cuda_graph = cfg_w.cuda_graph;
                         let mut use_hp_stream = cfg_w.high_priority_cuda_stream;
                         let sentinel = cuda_graph_sentinel_path();
                         if use_cuda_graph && sentinel.is_file() {
                             if use_hp_stream {
                                 append_startup_log(
-                                    "AUTO-FALLBACK (step 1/2): previous launch hung during CUDA Graph warmup; disabling high_priority_cuda_stream (keeping cuda_graph=true)",
+                                    "WARNING: previous launch did not finish CUDA Graph warmup; temporarily disabling high_priority_cuda_stream for this launch only (config.json unchanged, keeping cuda_graph=true)",
                                 );
                                 use_hp_stream = false;
-                                if let Ok(mut st) = sh_w.lock() {
-                                    st.cfg.high_priority_cuda_stream = false;
-                                    let _ = st.cfg.save();
-                                }
                             } else {
                                 append_startup_log(
-                                    "AUTO-FALLBACK (step 2/2): previous launch hung even without high_priority_cuda_stream; disabling cuda_graph",
+                                    "WARNING: previous launch did not finish CUDA Graph warmup; keeping config.json settings",
                                 );
-                                use_cuda_graph = false;
-                                if let Ok(mut st) = sh_w.lock() {
-                                    st.cfg.cuda_graph = false;
-                                    let _ = st.cfg.save();
-                                }
                             }
                             let _ = std::fs::remove_file(&sentinel);
                         }
