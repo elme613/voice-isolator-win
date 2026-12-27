@@ -37,6 +37,19 @@ const SILENCE_RESET_START: usize = 400; // >= 4.00s: reset early during a quiet 
 const SILENCE_RMS_THRESH: f32 = 0.008;  // ~ -42 dBFS
 const LOOKAHEADS: [usize; 3] = [0, 2, 4];
 
+// Idle GPU sleep (VAD-assisted silence skip) parameters:
+// - Entering sleep is gated by AI-verified wet output silence (so constant fans/hum still sleep).
+// - Waking up is triggered immediately on the same 80ms block by voice-band or broadband energy
+//   rising above the learned ambient noise floor (zero clipped speech onset).
+const SLEEP_WET_RMS_THRESH: f32 = 0.0020; // ~ -54 dBFS on AI-isolated output
+const SLEEP_HANGOVER_BLOCKS: u32 = 10;    // 10 * 80ms = 800ms continuous AI-verified silence
+const WAKE_ABS_RMS_THRESH: f32 = 0.0022;  // ~ -53 dBFS floor so soft whispers always wake
+const WAKE_PEAK_THRESH: f32 = 0.0080;     // ~ -42 dBFS transient/plosive wake
+const WAKE_SNR_MULT: f32 = 1.6;           // +4 dB above learned ambient noise floor
+const VOICE_BIN_LO: usize = 13;           // ~ 305 Hz at 48 kHz / 2048 FFT
+const VOICE_BIN_HI: usize = 146;          // ~ 3420 Hz at 48 kHz / 2048 FFT
+const SLEEP_FADE_SAMPLES: usize = 480;    // 10 ms smooth fade-out / fade-in
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetKind {
     None,
@@ -62,6 +75,7 @@ pub struct BlockOutput {
     pub infer_ms: f64,
     pub reset_kind: ResetKind,
     pub kv_age_sec: f32,
+    pub sleeping: bool,
 }
 
 enum KvTensor {
@@ -318,6 +332,12 @@ pub struct StreamingIsolatorEngine {
     tmp_frame: [f32; N_FFT],
     tmp_spec: [Complex32; BINS],
     tmp_syn: [f32; N_FFT],
+
+    // Idle GPU sleep state
+    sleeping: bool,
+    quiet_wet_blocks: u32,
+    ambient_voice_rms: f32,
+    ambient_dry_rms: f32,
 }
 
 impl StreamingIsolatorEngine {
@@ -382,8 +402,8 @@ impl StreamingIsolatorEngine {
         );
 
         let mut cuda_ep = ep::CUDA::default()
-            .with_tf32(false)
-            .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
+            .with_tf32(true)
+            .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Exhaustive)
             .with_cuda_graph(enable_cuda_graph);
         if high_priority_stream {
             cuda_ep = unsafe { cuda_ep.with_compute_stream(cuda_stream.raw_ptr() as *mut ()) };
@@ -550,6 +570,10 @@ impl StreamingIsolatorEngine {
             tmp_frame: [0.0; N_FFT],
             tmp_spec: [Complex32::new(0.0, 0.0); BINS],
             tmp_syn: [0.0; N_FFT],
+            sleeping: false,
+            quiet_wet_blocks: 0,
+            ambient_voice_rms: 0.0,
+            ambient_dry_rms: 0.0,
         })
     }
 
@@ -773,8 +797,59 @@ impl StreamingIsolatorEngine {
         }
     }
 
+    fn voice_band_rms(spectra: &[[Complex32; BINS]]) -> f32 {
+        if spectra.is_empty() {
+            return 0.0;
+        }
+        let mut energy = 0.0_f64;
+        for frame in spectra {
+            for c in &frame[VOICE_BIN_LO..VOICE_BIN_HI] {
+                energy += (c.re as f64) * (c.re as f64) + (c.im as f64) * (c.im as f64);
+            }
+        }
+        // Parseval normalization for Hann-windowed N_FFT real signal (2 * sum|X|^2 / (N^2 * 0.5))
+        let denom = spectra.len() as f64 * (N_FFT as f64) * (N_FFT as f64) * 0.25;
+        (energy / denom).sqrt() as f32
+    }
+
+    fn should_wake(&self, dry_rms: f32, dry_peak: f32, voice_rms: f32) -> bool {
+        let voice_thresh = (self.ambient_voice_rms * WAKE_SNR_MULT).max(WAKE_ABS_RMS_THRESH);
+        let dry_thresh = (self.ambient_dry_rms * WAKE_SNR_MULT).max(WAKE_ABS_RMS_THRESH);
+        let peak_thresh = (self.ambient_dry_rms * 4.5).max(WAKE_PEAK_THRESH);
+        voice_rms > voice_thresh || dry_rms > dry_thresh || dry_peak > peak_thresh
+    }
+
+    fn skip_block_as_silence(&mut self, spectra: &[[Complex32; BINS]]) -> Vec<f32> {
+        for s in spectra {
+            self.spec_buf.push_back(*s);
+            self.raw_buf.push_back(vec![0.0_f32; BINS * 4]);
+        }
+        self.frames += spectra.len();
+
+        if self.frames > self.lookahead + self.emitted {
+            self.emitted = self.frames - self.lookahead;
+        }
+        let upto = (self.emitted * HOP).saturating_sub(HALF);
+        let total = self.audio_base + self.audio.len();
+        let stop = upto.min(total);
+        let n = stop.saturating_sub(self.released);
+        self.released = stop;
+        self.ola.clear();
+        self.env.clear();
+        self.ola_base = self.released;
+        self.trim();
+        vec![0.0_f32; n]
+    }
+
     /// Push exactly `block_frames * HOP` samples -> returns `BlockOutput` with reset metadata.
-    pub fn push_block(&mut self, samples: &[f32]) -> Result<BlockOutput> {
+    /// When `force_bypass` is true (AI disabled) or `allow_sleep` is true and AI-verified silence
+    /// persists, GPU inference is skipped completely while keeping sample timestamps exact.
+    pub fn push_block(
+        &mut self,
+        samples: &[f32],
+        allow_sleep: bool,
+        force_bypass: bool,
+    ) -> Result<BlockOutput> {
         let out_start = self.released as i64;
         self.audio.extend_from_slice(samples);
         let total = self.audio_base + self.audio.len();
@@ -784,17 +859,92 @@ impl StreamingIsolatorEngine {
             0
         };
 
+        let mut dry_sq = 0.0_f32;
+        let mut dry_peak = 0.0_f32;
+        for &s in samples {
+            dry_sq += s * s;
+            let a = s.abs();
+            if a > dry_peak {
+                dry_peak = a;
+            }
+        }
+        let dry_rms = if samples.is_empty() {
+            0.0
+        } else {
+            (dry_sq / samples.len() as f32).sqrt()
+        };
+
+        // Bypass mode: skip GPU completely while keeping STFT/sample timeline aligned.
+        if force_bypass {
+            let mut out = Vec::new();
+            while self.frames + self.block_frames <= limit {
+                let spectra = self.analyze_block(self.frames, self.block_frames);
+                out.extend_from_slice(&self.skip_block_as_silence(&spectra));
+            }
+            if !self.sleeping {
+                self.sleeping = true;
+                self.quiet_wet_blocks = 0;
+                self.lanes[self.active_idx].frames = 0;
+                self.second_active = false;
+                self.cf_progress = 0;
+            }
+            return Ok(BlockOutput {
+                samples: out,
+                out_start_sample: out_start,
+                is_two_lane: false,
+                infer_ms: 0.0,
+                reset_kind: ResetKind::None,
+                kv_age_sec: 0.0,
+                sleeping: true,
+            });
+        }
+
+        if !allow_sleep && self.sleeping {
+            self.sleeping = false;
+            self.quiet_wet_blocks = 0;
+        }
+
         let mut any_two = false;
         let mut total_ms = 0.0;
         let mut last_reset = ResetKind::None;
-        let rms = if samples.is_empty() {
-            0.0
-        } else {
-            (samples.iter().map(|&s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
-        };
-        let is_quiet = rms < SILENCE_RMS_THRESH;
+        let mut last_voice_rms = 0.0_f32;
+        let mut woke_this_call = false;
+        let is_quiet = dry_rms < SILENCE_RMS_THRESH;
+
         while self.frames + self.block_frames <= limit {
             let spectra = self.analyze_block(self.frames, self.block_frames);
+            last_voice_rms = Self::voice_band_rms(&spectra);
+
+            if self.sleeping {
+                if !self.should_wake(dry_rms, dry_peak, last_voice_rms) {
+                    // Slowly adapt ambient floor downward when room gets quieter.
+                    if last_voice_rms < self.ambient_voice_rms {
+                        self.ambient_voice_rms =
+                            self.ambient_voice_rms * 0.98 + last_voice_rms * 0.02;
+                    }
+                    if dry_rms < self.ambient_dry_rms {
+                        self.ambient_dry_rms = self.ambient_dry_rms * 0.98 + dry_rms * 0.02;
+                    }
+                    let out = self.skip_block_as_silence(&spectra);
+                    return Ok(BlockOutput {
+                        samples: out,
+                        out_start_sample: out_start,
+                        is_two_lane: false,
+                        infer_ms: 0.0,
+                        reset_kind: ResetKind::None,
+                        kv_age_sec: 0.0,
+                        sleeping: true,
+                    });
+                }
+                // Wake up immediately on this exact block with a fresh KV cache.
+                self.sleeping = false;
+                self.quiet_wet_blocks = 0;
+                self.lanes[self.active_idx].frames = 0;
+                self.second_active = false;
+                self.cf_progress = 0;
+                woke_this_call = true;
+            }
+
             let (raw, is_two, dt_ms, rk) = self.run_block(&spectra, is_quiet)?;
             any_two |= is_two;
             total_ms += dt_ms;
@@ -815,8 +965,48 @@ impl StreamingIsolatorEngine {
             self.synthesize(self.emitted, count);
         }
         let upto = (self.emitted * HOP).saturating_sub(HALF);
-        let out = self.release(upto);
+        let mut out = self.release(upto);
         self.trim();
+
+        // Smooth 10ms fade-in on wake-up (sits inside the 20ms silent lookahead tail).
+        if woke_this_call && !out.is_empty() {
+            let fade = SLEEP_FADE_SAMPLES.min(out.len());
+            for (i, s) in out.iter_mut().take(fade).enumerate() {
+                *s *= (i + 1) as f32 / fade as f32;
+            }
+        }
+
+        // Track AI-verified wet silence to enter GPU sleep after hangover.
+        if allow_sleep && !out.is_empty() {
+            let wet_rms = (out.iter().map(|&s| s * s).sum::<f32>() / out.len() as f32).sqrt();
+            if wet_rms < SLEEP_WET_RMS_THRESH {
+                self.quiet_wet_blocks = self.quiet_wet_blocks.saturating_add(1);
+                if self.quiet_wet_blocks == 1 {
+                    self.ambient_voice_rms = last_voice_rms;
+                    self.ambient_dry_rms = dry_rms;
+                } else {
+                    self.ambient_voice_rms =
+                        self.ambient_voice_rms * 0.7 + last_voice_rms * 0.3;
+                    self.ambient_dry_rms = self.ambient_dry_rms * 0.7 + dry_rms * 0.3;
+                }
+                if self.quiet_wet_blocks >= SLEEP_HANGOVER_BLOCKS {
+                    let fade = SLEEP_FADE_SAMPLES.min(out.len());
+                    let start = out.len() - fade;
+                    for (i, s) in out[start..].iter_mut().enumerate() {
+                        *s *= 1.0 - (i + 1) as f32 / fade as f32;
+                    }
+                    self.sleeping = true;
+                    self.lanes[self.active_idx].frames = 0;
+                    self.second_active = false;
+                    self.cf_progress = 0;
+                }
+            } else {
+                self.quiet_wet_blocks = 0;
+            }
+        } else {
+            self.quiet_wet_blocks = 0;
+        }
+
         let kv_age_sec = self.lanes[self.active_idx].frames as f32 * 0.01;
         Ok(BlockOutput {
             samples: out,
@@ -825,6 +1015,7 @@ impl StreamingIsolatorEngine {
             infer_ms: total_ms,
             reset_kind: last_reset,
             kv_age_sec,
+            sleeping: self.sleeping,
         })
     }
 }

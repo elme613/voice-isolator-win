@@ -14,12 +14,16 @@ use std::process::Command;
 const REPO_API_LATEST: &str =
     "https://api.github.com/repos/elme613/voice-isolator-win/releases/latest";
 const EXE_ASSET_NAME: &str = "voice-isolator-win.exe";
+const MODEL_ASSET_NAME: &str = "model_f8_kv16_native.onnx";
 const MIN_EXE_BYTES: u64 = 1_000_000;
+const MIN_MODEL_BYTES: u64 = 50_000_000;
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
     pub version: String,
     pub download_url: String,
+    pub model_download_url: Option<String>,
+    pub model_size: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,16 +40,23 @@ pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Remove any leftover `voice-isolator-win.exe.old` created by a previous self-update.
+/// Remove any leftover `.old` / `.new` files created by a previous self-update.
 pub fn cleanup_old_exe() {
     if let Ok(exe) = std::env::current_exe() {
-        let old = PathBuf::from(format!("{}.old", exe.display()));
-        if old.is_file() {
-            let _ = std::fs::remove_file(&old);
+        for suffix in ["old", "new"] {
+            let p = PathBuf::from(format!("{}.{suffix}", exe.display()));
+            if p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
         }
-        let tmp = PathBuf::from(format!("{}.new", exe.display()));
-        if tmp.is_file() {
-            let _ = std::fs::remove_file(&tmp);
+        if let Some(dir) = exe.parent() {
+            let model_base = dir.join("model").join(MODEL_ASSET_NAME);
+            for suffix in ["old", "new"] {
+                let p = PathBuf::from(format!("{}.{suffix}", model_base.display()));
+                if p.is_file() {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
         }
     }
 }
@@ -88,9 +99,8 @@ pub fn check_for_update() -> Result<Option<UpdateInfo>> {
         return Ok(None);
     }
 
-    let download_url = json
-        .get("assets")
-        .and_then(|v| v.as_array())
+    let assets = json.get("assets").and_then(|v| v.as_array());
+    let download_url = assets
         .and_then(|arr| {
             arr.iter().find(|a| {
                 a.get("name").and_then(|n| n.as_str()) == Some(EXE_ASSET_NAME)
@@ -103,33 +113,38 @@ pub fn check_for_update() -> Result<Option<UpdateInfo>> {
         return Ok(None);
     };
 
+    let model_asset = assets.and_then(|arr| {
+        arr.iter().find(|a| {
+            a.get("name").and_then(|n| n.as_str()) == Some(MODEL_ASSET_NAME)
+        })
+    });
+    let model_download_url = model_asset
+        .and_then(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
+        .map(|s| s.to_string());
+    let model_size = model_asset.and_then(|a| a.get("size").and_then(|s| s.as_u64()));
+
     Ok(Some(UpdateInfo {
         version: latest_ver,
         download_url,
+        model_download_url,
+        model_size,
     }))
 }
 
-/// Download the new executable, swap it in place, and schedule a delayed relaunch.
-/// Caller should immediately exit the current process when this returns `Ok(())`.
-pub fn download_and_install(info: &UpdateInfo) -> Result<()> {
-    let exe = std::env::current_exe().context("Cannot locate current executable")?;
-    let new_path = PathBuf::from(format!("{}.new", exe.display()));
-    let old_path = PathBuf::from(format!("{}.old", exe.display()));
-
-    let _ = std::fs::remove_file(&new_path);
-
+fn download_file(url: &str, dest: &PathBuf, timeout_secs: &str, min_bytes: u64) -> Result<()> {
+    let _ = std::fs::remove_file(dest);
     let mut cmd = Command::new("curl.exe");
     cmd.args([
         "-sSL",
         "--fail",
         "--max-time",
-        "120",
+        timeout_secs,
         "-H",
         "User-Agent: voice-isolator-win",
         "-o",
     ]);
-    cmd.arg(&new_path);
-    cmd.arg(&info.download_url);
+    cmd.arg(dest);
+    cmd.arg(url);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -139,17 +154,57 @@ pub fn download_and_install(info: &UpdateInfo) -> Result<()> {
 
     let status = cmd.status().context("curl.exe download failed")?;
     if !status.success() {
-        let _ = std::fs::remove_file(&new_path);
+        let _ = std::fs::remove_file(dest);
         bail!("Download failed (status {status})");
     }
 
-    let meta = std::fs::metadata(&new_path).context("Downloaded exe missing")?;
-    if meta.len() < MIN_EXE_BYTES {
-        let _ = std::fs::remove_file(&new_path);
+    let meta = std::fs::metadata(dest).context("Downloaded file missing")?;
+    if meta.len() < min_bytes {
+        let _ = std::fs::remove_file(dest);
         bail!(
             "Downloaded file is unexpectedly small ({} bytes)",
             meta.len()
         );
+    }
+    Ok(())
+}
+
+/// Download the new executable (and updated ONNX model if published in the release),
+/// swap them in place, and schedule a delayed relaunch.
+/// Caller should immediately exit the current process when this returns `Ok(())`.
+pub fn download_and_install(info: &UpdateInfo) -> Result<()> {
+    let exe = std::env::current_exe().context("Cannot locate current executable")?;
+    let new_path = PathBuf::from(format!("{}.new", exe.display()));
+    let old_path = PathBuf::from(format!("{}.old", exe.display()));
+
+    download_file(&info.download_url, &new_path, "120", MIN_EXE_BYTES)?;
+
+    // Optionally update the bundled ONNX model if the release includes it and size differs.
+    if let (Some(model_url), Some(exe_dir)) = (&info.model_download_url, exe.parent()) {
+        let model_dir = exe_dir.join("model");
+        if model_dir.is_dir() {
+            let model_path = model_dir.join(MODEL_ASSET_NAME);
+            let local_size = std::fs::metadata(&model_path).ok().map(|m| m.len());
+            let need_model = match (local_size, info.model_size) {
+                (Some(loc), Some(rem)) => loc != rem,
+                _ => true,
+            };
+            if need_model {
+                let model_new = PathBuf::from(format!("{}.new", model_path.display()));
+                let model_old = PathBuf::from(format!("{}.old", model_path.display()));
+                if download_file(model_url, &model_new, "300", MIN_MODEL_BYTES).is_ok() {
+                    let _ = std::fs::remove_file(&model_old);
+                    if !model_path.exists() || std::fs::rename(&model_path, &model_old).is_ok() {
+                        if std::fs::rename(&model_new, &model_path).is_err() {
+                            let _ = std::fs::rename(&model_old, &model_path);
+                            let _ = std::fs::remove_file(&model_new);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&model_new);
+                    }
+                }
+            }
+        }
     }
 
     // Rename running exe out of the way and move the new exe into place.

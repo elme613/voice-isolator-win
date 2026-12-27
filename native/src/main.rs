@@ -411,7 +411,11 @@ fn run(args: &[String]) -> Result<()> {
                         }
                         expected_in_pos = Some(block.start_sample + block.samples.len() as i64);
 
-                        match engine.push_block(&block.samples) {
+                        let (ai_enabled, allow_idle_sleep) = sh_w
+                            .lock()
+                            .map(|s| (s.cfg.enabled, s.cfg.idle_sleep))
+                            .unwrap_or((true, true));
+                        match engine.push_block(&block.samples, allow_idle_sleep, !ai_enabled) {
                             Ok(bo) => {
                                 last_err = false;
                                 consecutive_errors = 0;
@@ -433,10 +437,24 @@ fn run(args: &[String]) -> Result<()> {
                                 }
                                 if let Ok(mut st) = sh_w.lock() {
                                     st.status.kv_age_sec = bo.kv_age_sec;
+                                    st.status.gpu_sleeping = bo.sleeping;
                                     match bo.reset_kind {
                                         ResetKind::Silence => st.status.silence_resets += 1,
                                         ResetKind::Forced => st.status.forced_resets += 1,
                                         ResetKind::None => {}
+                                    }
+                                    if bo.sleeping {
+                                        let hist = &mut st.status.latency_history;
+                                        if hist.len() >= MAX_LATENCY_HISTORY {
+                                            hist.pop_front();
+                                        }
+                                        hist.push_back(LatencyPoint {
+                                            ms: 0.0,
+                                            is_two_lane: false,
+                                            reset_kind: 0,
+                                            ahead_ms,
+                                            in_fallback: in_fb,
+                                        });
                                     }
                                 }
                                 if bo.infer_ms > 0.0 {
@@ -576,9 +594,14 @@ fn run(args: &[String]) -> Result<()> {
                                 } else {
                                     TrayStatusKind::Wet
                                 };
+                                let display_summary = if st.status.gpu_sleeping && st.cfg.enabled && !last_err {
+                                    format!("省電力待機 (GPU 0%) | ahead {ahead_ms:.0}ms")
+                                } else {
+                                    summary.clone()
+                                };
                                 st.status.kind = kind;
-                                st.status.summary = summary.clone();
-                                st.status.tooltip = format!("Voice Isolator: {summary}");
+                                st.status.summary = display_summary.clone();
+                                st.status.tooltip = format!("Voice Isolator: {display_summary}");
                                 if avg_1.is_some() {
                                     st.status.avg_1l_ms = avg_1;
                                 }

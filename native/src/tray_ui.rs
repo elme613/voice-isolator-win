@@ -85,6 +85,7 @@ pub struct UiStatus {
     pub kv_age_sec: f32,
     pub silence_resets: u64,
     pub forced_resets: u64,
+    pub gpu_sleeping: bool,
     pub last_error: Option<String>,
     pub latency_history: VecDeque<LatencyPoint>,
 }
@@ -106,6 +107,7 @@ impl Default for UiStatus {
             kv_age_sec: 0.0,
             silence_resets: 0,
             forced_resets: 0,
+            gpu_sleeping: false,
             last_error: None,
             latency_history: VecDeque::with_capacity(MAX_LATENCY_HISTORY),
         }

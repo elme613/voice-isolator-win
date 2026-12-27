@@ -69,6 +69,9 @@ pub struct AppConfig {
     /// Automatically check GitHub Releases every hour and install updates when available.
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    /// Skip GPU inference during verified silence / non-speech to drop idle GPU usage to ~0%.
+    #[serde(default = "default_true")]
+    pub idle_sleep: bool,
 }
 
 impl Default for AppConfig {
@@ -94,6 +97,7 @@ impl Default for AppConfig {
             crossfade_frames: 0,
             cuda_graph: true,
             auto_update: true,
+            idle_sleep: true,
         }
     }
 }

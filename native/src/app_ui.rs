@@ -69,6 +69,7 @@ pub struct VoiceIsolatorApp {
     gate_threshold_db: f32,
     autostart: bool,
     auto_update: bool,
+    idle_sleep: bool,
     config_dirty: bool,
     last_config_save: Instant,
     dwm_dark_applied: bool,
@@ -90,6 +91,7 @@ impl VoiceIsolatorApp {
             gate_enabled,
             gate_threshold_db,
             auto_update,
+            idle_sleep,
         ) = {
             let mut st = shared.lock().unwrap();
             st.egui_ctx = Some(cc.egui_ctx.clone());
@@ -101,6 +103,7 @@ impl VoiceIsolatorApp {
                 st.cfg.gate_enabled,
                 st.cfg.gate_threshold_db,
                 st.cfg.auto_update,
+                st.cfg.idle_sleep,
             )
         };
 
@@ -127,6 +130,7 @@ impl VoiceIsolatorApp {
             gate_threshold_db,
             autostart,
             auto_update,
+            idle_sleep,
             config_dirty: false,
             last_config_save: Instant::now(),
             dwm_dark_applied: false,
@@ -210,8 +214,18 @@ impl eframe::App for VoiceIsolatorApp {
             self.dwm_dark_applied = true;
         }
 
-        // Handle tray icon left-click restore request first so it always wins
+        // Sync hidden_in_tray with actual OS window visibility at frame start so restoring
+        // via shortcut/taskbar/second-instance can never stay stuck in 1 FPS tray throttle.
         let is_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        if self.hidden_in_tray
+            && !is_minimized
+            && (ctx.input(|i| i.viewport().focused == Some(true) || i.pointer.has_pointer())
+                || is_main_window_visible())
+        {
+            self.hidden_in_tray = false;
+        }
+
+        // Handle tray icon left-click restore request first so it always wins
         let show_req = self
             .shared
             .lock()
@@ -325,6 +339,20 @@ impl eframe::App for VoiceIsolatorApp {
                             {
                                 let mut st = self.shared.lock().unwrap();
                                 st.cfg.auto_update = self.auto_update;
+                                let _ = st.cfg.save();
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.idle_sleep,
+                                    RichText::new("無音時省電力")
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .on_hover_text("喋っていない無音区間は GPU 推論を自動停止します（発話時に即復帰）")
+                                .changed()
+                            {
+                                let mut st = self.shared.lock().unwrap();
+                                st.cfg.idle_sleep = self.idle_sleep;
                                 let _ = st.cfg.save();
                             }
                         });
@@ -1258,7 +1286,7 @@ impl eframe::App for VoiceIsolatorApp {
         } else if status.kind == TrayStatusKind::Loading {
             200
         } else {
-            33
+            16
         };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
@@ -1866,3 +1894,22 @@ fn apply_dwm_dark_titlebar() {
 
 #[cfg(not(windows))]
 fn apply_dwm_dark_titlebar() {}
+
+#[cfg(windows)]
+fn is_main_window_visible() -> bool {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, IsWindowVisible};
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(None, w!("Voice Isolator")) {
+            if !hwnd.0.is_null() {
+                return IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn is_main_window_visible() -> bool {
+    true
+}
